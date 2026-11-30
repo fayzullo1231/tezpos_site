@@ -48,9 +48,11 @@ MSG_OVERDUE = (
 
 PLACEHOLDER_NAMES = {"tezpos", "qarz", "mijoz", "tp"}
 
-# Telegram: resolvePhone — max 1 so‘rov ~3 soniyada
-RESOLVE_PAUSE_SEC = 3.5
-SEND_PAUSE_SEC = 1.5
+# Telegram: resolvePhone — FloodWait bo‘lmasin (sekinroq)
+RESOLVE_PAUSE_SEC = 6.5
+SEND_PAUSE_SEC = 2.0
+IMPORT_CHUNK = 12
+PENDING_RESOLVE_LIMIT = 25
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
@@ -903,17 +905,19 @@ async def _resolve_phone_for_send(client, phone_n: str, contact_name: str = "") 
     return imported if isinstance(imported, dict) else _meta_err("Telegram topilmadi")
 
 
-def debtors_pending_telegram(shops, limit: int = 120) -> list:
+def debtors_pending_telegram(shops, limit: int | None = None) -> list:
     """Tekshirilmoqda / xato / eski topilmadi — qayta kontakt qidiriladi."""
     from datetime import timedelta
 
     from django.db.models import F, Q
 
+    if limit is None:
+        limit = PENDING_RESOLVE_LIMIT
     keys = sorted({str(s or "").strip().lower() for s in (shops or []) if str(s or "").strip()})
     if not keys:
         return []
     stale_miss = timezone.now() - timedelta(minutes=45)
-    fresh_err = timezone.now() - timedelta(minutes=1)
+    fresh_err = timezone.now() - timedelta(minutes=3)
     return list(
         ClientDebtor.objects.filter(shop_key__in=keys, is_active=True)
         .exclude(phone="")
@@ -1016,11 +1020,12 @@ async def resolve_pending_on_client(client, debtors) -> int:
         return left
 
     use_plus = False
+    chunk_n = IMPORT_CHUNK
     try:
-        for start in range(0, len(rows), 40):
+        for start in range(0, len(rows), chunk_n):
             if not client.is_connected():
                 break
-            chunk = rows[start : start + 40]
+            chunk = rows[start : start + chunk_n]
             left = await _import_chunk(chunk, use_plus)
             if start == 0 and not use_plus and len(left) == len(chunk):
                 await asyncio.sleep(RESOLVE_PAUSE_SEC)
@@ -1035,7 +1040,9 @@ async def resolve_pending_on_client(client, debtors) -> int:
             missed.extend(left)
             await asyncio.sleep(RESOLVE_PAUSE_SEC)
     except FloodWaitError as exc:
-        print(f"telegram qidiruv to'xtadi: flood {getattr(exc, 'seconds', '')}", flush=True)
+        wait = min(int(getattr(exc, "seconds", 0) or 0) + 2, 90)
+        print(f"telegram qidiruv to'xtadi: flood {wait}s", flush=True)
+        await asyncio.sleep(wait)
         return found
     except RPCError as exc:
         print(f"telegram import xato: {exc}", flush=True)
