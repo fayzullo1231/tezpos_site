@@ -56,8 +56,20 @@ PENDING_RESOLVE_LIMIT = 12
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
-# Global FloodWait — qayta-qayta ResolvePhone urilmasin
+# Global FloodWait — qayta-qayta ResolvePhone urilmasin (fayl orqali restartga chidamli)
 _flood_until_ts: float = 0.0
+_FLOOD_MARK = "/tmp/tezpos-tg-flood-until"
+
+
+def _load_flood_mark() -> None:
+    global _flood_until_ts
+    try:
+        raw = open(_FLOOD_MARK, encoding="utf-8").read().strip()
+        ts = float(raw or 0)
+        if ts > _flood_until_ts:
+            _flood_until_ts = ts
+    except Exception:
+        pass
 
 
 def _note_flood(seconds: float = 30) -> None:
@@ -66,13 +78,19 @@ def _note_flood(seconds: float = 30) -> None:
 
     # Telegram ba’zan 1–2 soat FloodWait beradi — to‘liq kutamiz
     wait = max(5.0, min(float(seconds or 30), 7200.0))
-    _flood_until_ts = max(_flood_until_ts, _t.time() + wait)
+    until = _t.time() + wait
+    _flood_until_ts = max(_flood_until_ts, until)
+    try:
+        open(_FLOOD_MARK, "w", encoding="utf-8").write(str(int(_flood_until_ts)))
+    except Exception:
+        pass
     print(f"telegram flood cooldown {wait:.0f}s", flush=True)
 
 
 def _flood_remaining() -> float:
     import time as _t
 
+    _load_flood_mark()
     return max(0.0, _flood_until_ts - _t.time())
 
 
