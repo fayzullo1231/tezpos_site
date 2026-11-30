@@ -29,6 +29,23 @@ KIND_DUE_TODAY = "due_today"
 KIND_OVERDUE = "overdue"
 KIND_BALANCE = "balance"
 
+MSG_DUE_TODAY = (
+    "Assalomu alaykum! Hurmatli mijoz, {shop}dagi {amount} so‘mlik qarzingizni "
+    "bugun, {date} kuni qaytarish muddati belgilangan. Iltimos, qarzingizni "
+    "o‘z vaqtida to‘lashni unutmang."
+)
+
+MSG_SOON = (
+    "Eslatma! Hurmatli mijoz, {shop}dagi {amount} so‘mlik qarzingizni qaytarish "
+    "muddati {date} kuni. To‘lovni o‘z vaqtida amalga oshirishingizni so‘raymiz."
+)
+
+MSG_OVERDUE = (
+    "Hurmatli mijoz! Sizning {shop}dagi {amount} so‘mlik qarzingizni to‘lash "
+    "muddati {date} kuni tugagan. Hozirda to‘lov {days} kun kechikkan. "
+    "Iltimos, qarzingizni imkon qadar tezroq to‘lashingizni so‘raymiz."
+)
+
 PLACEHOLDER_NAMES = {"tezpos", "qarz", "mijoz", "tp"}
 
 # Telegram: resolvePhone — max 1 so‘rov ~3 soniyada
@@ -124,10 +141,26 @@ def build_reminder_text(
     due: date | None,
     overdue_days: int = 0,
 ) -> str:
-    del kind, due, overdue_days
-    head = (shop or "Import Product").strip() or "Import Product"
-    money = devsms._fmt_som(amount)
-    return f"{head}\n\nQarz: {money} so'm\n\nQoldiq: {money} so'm"
+    head = (shop or "Kulol Optom").strip() or "Kulol Optom"
+    money = _fmt_amount(amount)
+    date_s = due.strftime("%d.%m.%Y") if due else ""
+    if kind == KIND_DUE_TODAY and due:
+        body = MSG_DUE_TODAY.format(shop=head, amount=money, date=date_s)
+    elif kind == KIND_SOON and due:
+        body = MSG_SOON.format(shop=head, amount=money, date=date_s)
+    elif kind == KIND_OVERDUE and due:
+        body = MSG_OVERDUE.format(
+            shop=head,
+            amount=money,
+            date=date_s,
+            days=max(1, int(overdue_days or 0)),
+        )
+    else:
+        body = (
+            f"{head}\n\nQarz: {money} so'm\n\nQoldiq: {money} so'm"
+            + (f"\n\nQaytarish: {date_s}" if date_s else "")
+        )
+    return body
 
 
 def parse_remind_weekdays(raw) -> set[int]:
@@ -879,8 +912,8 @@ def debtors_pending_telegram(shops, limit: int = 120) -> list:
     keys = sorted({str(s or "").strip().lower() for s in (shops or []) if str(s or "").strip()})
     if not keys:
         return []
-    stale = timezone.now() - timedelta(hours=4)
-    fresh_err = timezone.now() - timedelta(minutes=2)
+    stale_miss = timezone.now() - timedelta(minutes=45)
+    fresh_err = timezone.now() - timedelta(minutes=1)
     return list(
         ClientDebtor.objects.filter(shop_key__in=keys, is_active=True)
         .exclude(phone="")
@@ -891,7 +924,7 @@ def debtors_pending_telegram(shops, limit: int = 120) -> list:
             | Q(telegram_status="error", telegram_checked_at__isnull=True)
             | Q(telegram_status="error", telegram_checked_at__lt=fresh_err)
             | Q(telegram_status="no_telegram", telegram_checked_at__isnull=True)
-            | Q(telegram_status="no_telegram", telegram_checked_at__lt=stale)
+            | Q(telegram_status="no_telegram", telegram_checked_at__lt=stale_miss)
         )
         .order_by(F("telegram_checked_at").asc(nulls_first=True), "id")[: max(1, limit)]
     )
@@ -1058,9 +1091,7 @@ def _save_status(debtor: ClientDebtor, status: str) -> None:
 
 @sync_to_async
 def apply_telegram_meta(debtor: ClientDebtor, meta: dict) -> None:
-    """Topilgan id saqlanadi. Qayta-qayta error — «Tekshirilmoqda»da qotmasin."""
-    from datetime import timedelta
-
+    """Topilgan id saqlanadi. Vaqtincha xato hech qachon «Telegram topilmadi»ga aylanmaydi."""
     status = meta.get("status") or "error"
     new_id = str(meta.get("telegram_id") or "").strip()
     new_hash = str(meta.get("access_hash") or "").strip()
@@ -1076,6 +1107,7 @@ def apply_telegram_meta(debtor: ClientDebtor, meta: dict) -> None:
         if new_name:
             debtor.telegram_name = new_name
     elif status == "no_telegram" and not (debtor.telegram_id or "").strip():
+        # Faqat aniq resolve/import «yo‘q» deganida
         debtor.telegram_status = "no_telegram"
         debtor.telegram_id = ""
         debtor.telegram_access_hash = ""
@@ -1084,18 +1116,8 @@ def apply_telegram_meta(debtor: ClientDebtor, meta: dict) -> None:
     elif status == "no_phone" and not (debtor.telegram_id or "").strip():
         debtor.telegram_status = "no_phone"
     elif not (debtor.telegram_id or "").strip():
-        # 1-urinish: error (Tekshirilmoqda); 2+/eski: topilmadi — qotib qolmasin
-        prev = (debtor.telegram_status or "").strip()
-        checked = debtor.telegram_checked_at
-        stale = bool(
-            checked and (timezone.now() - checked) >= timedelta(minutes=5)
-        )
-        if prev in ("error", "no_telegram") or stale:
-            debtor.telegram_status = "no_telegram"
-            debtor.telegram_username = ""
-            debtor.telegram_name = ""
-        else:
-            debtor.telegram_status = "error"
+        # flood/privacy/listener offline — Tekshirilmoqda, keyinroq qayta uriniladi
+        debtor.telegram_status = "error"
     debtor.telegram_checked_at = timezone.now()
     debtor.save(
         update_fields=[

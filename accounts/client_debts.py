@@ -871,17 +871,8 @@ def _serialize_debtor(row: ClientDebtor, *, with_ledger=False, limit=80) -> dict
     elif tg_status == "no_telegram":
         tg_display = "Telegram topilmadi"
     elif tg_status == "error" or (phone_ok and not tg_status):
-        # Yangi — tekshirilmoqda; eski error — qotib qolmasin
-        checked = getattr(row, "telegram_checked_at", None)
-        age_sec = (
-            (timezone.now() - checked).total_seconds() if checked else None
-        )
-        if checked and age_sec is not None and age_sec >= 120:
-            tg_display = "Telegram topilmadi"
-            if not tg_status:
-                tg_status = "no_telegram"
-        else:
-            tg_display = "Tekshirilmoqda"
+        # Vaqtincha xato / hali resolve — yolg‘on «topilmadi» ko‘rsatilmasin
+        tg_display = "Tekshirilmoqda"
     else:
         tg_display = ""
         if (row.phone or "").strip() and not phone_ok:

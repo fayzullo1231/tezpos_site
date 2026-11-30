@@ -170,10 +170,9 @@ class Command(BaseCommand):
             if row.telegram_status == "no_phone" or not (row.phone or "").strip():
                 no_tg += 1
                 continue
-            # Aniq «Telegram yo‘q» ni 12 soat ichida qayta yopmaymiz.
-            # Vaqtincha xato yoki eski belgi keyingi eslatmada qayta uriniladi.
+            # Yangi «Telegram yo‘q» ni 90 daqiqada qayta yopmaymiz; keyin qayta uriniladi.
             if row.telegram_status == "no_telegram" and row.telegram_checked_at:
-                fresh = timezone.now() - row.telegram_checked_at < timedelta(hours=12)
+                fresh = timezone.now() - row.telegram_checked_at < timedelta(minutes=90)
                 has_peer = bool(
                     (row.telegram_id or "").strip()
                     and (getattr(row, "telegram_access_hash", "") or "").strip()
