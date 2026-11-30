@@ -1220,6 +1220,7 @@ async def _send_by_phone(
             user = await client.get_entity(direct_peer)
             meta = _meta_ok(user)
         except Exception:
+            # Hash bilan peer — get_entity ishlamasa ham yuborishga urinamiz
             user = None
             meta = {
                 "ok": True,
@@ -1232,22 +1233,28 @@ async def _send_by_phone(
                 else "Telegram bor",
                 "error": "",
             }
-    if user is None and direct_peer is None and tid.isdigit():
-        try:
-            entity = await client.get_entity(int(tid))
-            user = entity
-            meta = _meta_ok(entity)
-        except Exception:
-            user = None
 
     uname = str(username or "").strip().lstrip("@")
-    if user is None and direct_peer is None and uname:
+    if user is None and uname:
         try:
             entity = await client.get_entity(uname)
             user = entity
             meta = _meta_ok(entity)
         except Exception:
             user = None
+
+    if user is None and tid.isdigit():
+        try:
+            entity = await client.get_entity(int(tid))
+            user = entity
+            meta = _meta_ok(entity)
+        except Exception:
+            try:
+                inp = await client.get_input_entity(int(tid))
+                user = await client.get_entity(inp)
+                meta = _meta_ok(user)
+            except Exception:
+                user = None
 
     if user is None and direct_peer is None:
         meta = await _resolve_phone_for_send(client, phone_n, contact_name)
