@@ -499,7 +499,13 @@ class Command(BaseCommand):
             first = True
             try:
                 while True:
-                    await asyncio.sleep(8 if first else 90)
+                    # Flood bo‘lsa uzoqroq kutamiz — yangi raqamlar keyin import qilinadi
+                    from accounts.telethon_debt import _flood_remaining, _under_flood
+
+                    if _under_flood():
+                        await asyncio.sleep(max(30.0, _flood_remaining()))
+                    else:
+                        await asyncio.sleep(5 if first else 75)
                     first = False
                     if box.get("client") is None or not ready.is_set():
                         continue

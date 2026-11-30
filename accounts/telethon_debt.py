@@ -49,12 +49,33 @@ MSG_OVERDUE = (
 PLACEHOLDER_NAMES = {"tezpos", "qarz", "mijoz", "tp"}
 
 # Telegram: resolvePhone — FloodWait bo‘lmasin (sekinroq)
-RESOLVE_PAUSE_SEC = 6.5
+RESOLVE_PAUSE_SEC = 8.0
 SEND_PAUSE_SEC = 2.0
-IMPORT_CHUNK = 12
-PENDING_RESOLVE_LIMIT = 25
+IMPORT_CHUNK = 1  # bittalab import — yangi raqam kontaktga saqlansin
+PENDING_RESOLVE_LIMIT = 12
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+
+# Global FloodWait — qayta-qayta ResolvePhone urilmasin
+_flood_until_ts: float = 0.0
+
+
+def _note_flood(seconds: float = 30) -> None:
+    global _flood_until_ts
+    import time as _t
+
+    wait = max(5.0, min(float(seconds or 30), 180.0))
+    _flood_until_ts = max(_flood_until_ts, _t.time() + wait)
+
+
+def _flood_remaining() -> float:
+    import time as _t
+
+    return max(0.0, _flood_until_ts - _t.time())
+
+
+def _under_flood() -> bool:
+    return _flood_remaining() > 0.5
 
 
 def _utf16_len(s: str) -> int:
@@ -699,11 +720,12 @@ async def _resolve_phone(client, phone_n: str) -> dict:
                 return _meta_ok(users[0])
             except FloodWaitError as exc:
                 floods += 1
-                if floods > 2:
-                    return _meta_err("FloodWait")
-                wait = min(int(getattr(exc, "seconds", 0) or 0) + 1, 15)
+                wait = int(getattr(exc, "seconds", 0) or 0) + 2
+                _note_flood(wait)
                 logger.warning("FloodWait %ss — kutilyapti", wait)
-                await asyncio.sleep(wait)
+                if floods > 1 or wait > 45:
+                    return _meta_err("FloodWait")
+                await asyncio.sleep(min(wait, 60))
             except RPCError as exc:
                 if _phone_not_occupied(exc):
                     saw_not_occupied = True
@@ -737,6 +759,7 @@ def _user_from_import(result):
 
 
 def _parse_import(result, by_cid: dict):
+    """ImportContacts javobidan userlarni topadi (imported + phone match)."""
     users = {}
     for u in list(getattr(result, "users", None) or []):
         try:
@@ -744,6 +767,7 @@ def _parse_import(result, by_cid: dict):
         except (TypeError, ValueError):
             continue
     found = []
+    hit_cids: set[int] = set()
     for imp in list(getattr(result, "imported", None) or []):
         try:
             cid = int(getattr(imp, "client_id", 0) or 0)
@@ -754,6 +778,31 @@ def _parse_import(result, by_cid: dict):
         if user is None or cid not in by_cid:
             continue
         found.append((cid, user))
+        hit_cids.add(cid)
+    # Popular/retry bo‘lsa ham users[] da phone bo‘lishi mumkin — o‘tkazib yubormaymiz
+    phone_to_cid: dict[str, int] = {}
+    for cid, pair in by_cid.items():
+        digits = ""
+        if isinstance(pair, tuple) and len(pair) >= 2:
+            digits = _uz_phone_digits(pair[1]) or "".join(
+                ch for ch in str(pair[1] or "") if ch.isdigit()
+            )
+        else:
+            digits = _uz_phone_digits(pair) or "".join(
+                ch for ch in str(pair or "") if ch.isdigit()
+            )
+        if digits:
+            phone_to_cid[digits] = cid
+            phone_to_cid[digits[-9:]] = cid
+    for u in users.values():
+        ph = "".join(ch for ch in str(getattr(u, "phone", "") or "") if ch.isdigit())
+        if not ph:
+            continue
+        cid = phone_to_cid.get(ph) or phone_to_cid.get(ph[-9:] if len(ph) >= 9 else "")
+        if cid is None or cid in hit_cids:
+            continue
+        found.append((cid, u))
+        hit_cids.add(cid)
     if not found and len(users) == 1 and len(by_cid) == 1:
         found.append((next(iter(by_cid)), next(iter(users.values()))))
     retry = []
@@ -826,28 +875,47 @@ async def _import_user_by_phone(client, phone_n: str, contact_name: str = "") ->
             try:
                 result = await client(ImportContactsRequest([contact]))
             except FloodWaitError as exc:
-                wait = min(int(getattr(exc, "seconds", 0) or 0) + 1, 12)
+                wait = int(getattr(exc, "seconds", 0) or 0) + 2
+                _note_flood(wait)
                 logger.warning("FloodWait import %ss", wait)
-                await asyncio.sleep(wait)
+                await asyncio.sleep(min(wait, 60))
                 continue
             except RPCError as exc:
                 logger.warning("import RPC %s", exc)
                 last = _meta_err(str(exc))
                 break
             user = _user_from_import(result)
+            if user is None:
+                _found, retry, popular = _parse_import(
+                    result, {client_id: (_uz_phone_digits(phone_n) or phone, phone)}
+                )
+                if _found:
+                    user = _found[0][1]
+                elif retry and attempt == 0:
+                    await asyncio.sleep(3)
+                    continue
+                elif popular:
+                    saw_popular = True
+                else:
+                    saw_empty = True
             if user is not None:
                 meta = _meta_ok(user)
                 meta["_imported"] = True
                 await _ensure_saved_contact(client, user, phone, first)
                 return meta
-            _found, retry, popular = _parse_import(result, {client_id: phone})
-            if retry and attempt == 0:
-                await asyncio.sleep(2)
-                continue
-            if popular:
-                saw_popular = True
-            else:
-                saw_empty = True
+            # Import bo‘sh — get_entity(+998…) ba’zan topadi
+            for ent_phone in (phone, "+" + _uz_phone_digits(phone_n) if _uz_phone_digits(phone_n) else ""):
+                if not ent_phone:
+                    continue
+                try:
+                    ent = await client.get_entity(ent_phone)
+                    if ent is not None:
+                        meta = _meta_ok(ent)
+                        meta["_imported"] = True
+                        await _ensure_saved_contact(client, ent, phone, first)
+                        return meta
+                except Exception:
+                    pass
             break
     if saw_popular:
         return _meta_err("popular")
@@ -877,16 +945,27 @@ async def _delete_temp_contact(client, user) -> None:
 
 async def _resolve_phone_for_send(client, phone_n: str, contact_name: str = "") -> dict:
     """
-    +998 resolvePhone → importContacts.
-    popular_invites = Telegram BOR, lekin yopiq — «topilmadi» deb yozilmaydi.
+    Avval ImportContacts (kontaktga yozadi), keyin resolvePhone.
+    Yangi raqamlar shu yo‘l bilan topilib saqlanadi.
     """
     phone_n = _uz_phone_digits(phone_n) or phone_n
-    resolved = await _resolve_phone(client, phone_n)
-    if resolved.get("ok") and resolved.get("user") is not None:
-        return resolved
+    # 1) Import — kontaktga qo‘shadi (yangi mijozlar uchun asosiy yo‘l)
     imported = await _import_user_by_phone(client, phone_n, contact_name)
     if imported.get("ok") and imported.get("user") is not None:
         return imported
+    # 2) Flood bo‘lsa ResolvePhone ni urmaymiz — bo‘ron kuchayadi
+    if _under_flood() or (imported.get("error") or "").lower().find("flood") >= 0:
+        return imported if isinstance(imported, dict) else _meta_err("FloodWait")
+    resolved = await _resolve_phone(client, phone_n)
+    if resolved.get("ok") and resolved.get("user") is not None:
+        await _ensure_saved_contact(
+            client,
+            resolved["user"],
+            phone_n,
+            contact_name,
+        )
+        resolved["_imported"] = True
+        return resolved
     # popular = raqamda Telegram bor (privacy) — qayta uriniladi
     if imported.get("error") == "popular":
         return _meta_err("popular")
@@ -897,10 +976,8 @@ async def _resolve_phone_for_send(client, phone_n: str, contact_name: str = "") 
     ):
         return _meta_no_tg()
     if resolved.get("status") == "no_telegram" and imported.get("status") == "error":
-        # Import flood/RPC — hali topilmadi deb mahkamlamaymiz
         return _meta_err(imported.get("error") or "import_retry")
     if imported.get("error") == "import_empty":
-        # Resolve privacy bo‘lishi mumkin — qayta urinish
         return _meta_err("pending")
     return imported if isinstance(imported, dict) else _meta_err("Telegram topilmadi")
 
@@ -940,9 +1017,8 @@ async def resolve_pending_on_client(client, debtors) -> int:
     popular_invites «Telegram yo‘q» qilib yozilmaydi.
     Topilmaganlar sekin resolvePhone bilan qayta tekshiriladi.
     """
-    from telethon.errors import FloodWaitError, RPCError
-    from telethon.tl.functions.contacts import GetContactsRequest, ImportContactsRequest
-    from telethon.tl.types import InputPhoneContact
+    from telethon.errors import FloodWaitError
+    from telethon.tl.functions.contacts import GetContactsRequest
 
     rows = []
     for row in debtors or []:
@@ -1005,97 +1081,34 @@ async def resolve_pending_on_client(client, debtors) -> int:
     if not rows:
         return found
 
-    async def _import_chunk(chunk, plus: bool):
-        by_cid = {}
-        contacts = []
-        for row, digits in chunk:
-            cid = random.randint(1, 0x7FFFFFFF)
-            while cid in by_cid:
-                cid = random.randint(1, 0x7FFFFFFF)
-            phone = ("+" + digits) if plus else digits
-            by_cid[cid] = (row, digits)
-            contacts.append(
-                InputPhoneContact(
-                    client_id=cid,
-                    phone=phone,
-                    first_name=(getattr(row, "name", "") or "Mijoz").strip()[:32] or "Mijoz",
-                    last_name="",
-                )
-            )
-        result = await client(ImportContactsRequest(contacts))
-        got, retry, popular = _parse_import(result, by_cid)
-        print(
-            f"telegram import plus={int(plus)} soni={len(chunk)} "
-            f"topildi={len(got)} popular={len(popular)} retry={len(retry)}",
-            flush=True,
-        )
-        hit = set()
-        for cid, user in got:
-            pair = by_cid.get(cid)
-            if pair is None:
-                continue
-            await _save_found(pair[0], user, pair[1])
-            hit.add(cid)
-        if retry:
-            await asyncio.sleep(RESOLVE_PAUSE_SEC)
-            again = [c for c in contacts if c.client_id in set(retry) and c.client_id not in hit]
-            if again:
-                result2 = await client(ImportContactsRequest(again))
-                got2, _retry2, _pop2 = _parse_import(result2, by_cid)
-                for cid, user in got2:
-                    if cid in hit:
-                        continue
-                    pair = by_cid.get(cid)
-                    if pair is None:
-                        continue
-                    await _save_found(pair[0], user, pair[1])
-                    hit.add(cid)
-        left = [by_cid[cid] for cid in by_cid if cid not in hit]
-        return left
-
-    use_plus = False
-    chunk_n = IMPORT_CHUNK
-    try:
-        for start in range(0, len(rows), chunk_n):
-            if not client.is_connected():
-                break
-            chunk = rows[start : start + chunk_n]
-            left = await _import_chunk(chunk, use_plus)
-            if start == 0 and not use_plus and len(left) == len(chunk):
-                await asyncio.sleep(RESOLVE_PAUSE_SEC)
-                left = await _import_chunk(chunk, True)
-                if len(left) < len(chunk):
-                    use_plus = True
-                else:
-                    print(
-                        "telegram import bo'sh — raqamdan bittalab qidiriladi",
-                        flush=True,
-                    )
-            missed.extend(left)
-            await asyncio.sleep(RESOLVE_PAUSE_SEC)
-    except FloodWaitError as exc:
-        wait = min(int(getattr(exc, "seconds", 0) or 0) + 2, 90)
-        print(f"telegram qidiruv to'xtadi: flood {wait}s", flush=True)
-        await asyncio.sleep(wait)
-        return found
-    except RPCError as exc:
-        print(f"telegram import xato: {exc}", flush=True)
-        return found
-
-    streak = 0
-    for row, digits in missed:
+    # 2) Yangi raqamlar — bittalab ImportContacts (kontaktga yozadi)
+    print(f"telegram yangi raqamlar import={len(rows)}", flush=True)
+    for row, digits in rows:
         if not client.is_connected():
             break
+        if _under_flood():
+            left = _flood_remaining()
+            print(f"telegram flood cooldown {left:.0f}s — keyinroq", flush=True)
+            missed.append((row, digits))
+            continue
         try:
-            meta2 = await _resolve_phone_for_send(
+            meta2 = await _import_user_by_phone(
                 client, digits, str(getattr(row, "name", "") or "")
             )
+        except FloodWaitError as exc:
+            wait = int(getattr(exc, "seconds", 0) or 0) + 2
+            _note_flood(wait)
+            print(f"telegram import flood {wait}s", flush=True)
+            missed.append((row, digits))
+            await asyncio.sleep(min(wait, 60))
+            continue
         except Exception as exc:
-            logger.warning("resolve_for_send qoldiq %s", exc)
-            break
+            logger.warning("import yangi raqam %s", exc)
+            missed.append((row, digits))
+            await asyncio.sleep(RESOLVE_PAUSE_SEC)
+            continue
         if meta2.get("ok") and meta2.get("user") is not None:
             await _save_found(row, meta2["user"], digits)
-            streak = 0
         elif meta2.get("status") == "no_telegram":
             clean = {
                 k: v
@@ -1103,12 +1116,7 @@ async def resolve_pending_on_client(client, debtors) -> int:
                 if k not in ("user", "_privacy", "_imported")
             }
             await apply_telegram_meta(row, clean)
-            streak += 1
-        elif "flood" in str(meta2.get("error") or "").lower():
-            print("telegram qidiruv to'xtadi: flood", flush=True)
-            break
         else:
-            # popular/pending — status error, keyinroq qayta uriniladi
             clean = {
                 k: v
                 for k, v in meta2.items()
@@ -1116,10 +1124,63 @@ async def resolve_pending_on_client(client, debtors) -> int:
             }
             if clean:
                 await apply_telegram_meta(row, clean)
-            streak += 1
-            if streak >= 12:
-                print("telegram qidiruv: keyingi tsiklga qoldi", flush=True)
-                break
+            missed.append((row, digits))
+        await asyncio.sleep(RESOLVE_PAUSE_SEC)
+
+    # 3) Faqat flood yo‘q bo‘lsa ResolvePhone (sekin)
+    if _under_flood():
+        print(
+            f"telegram ResolvePhone o'tkazib yuborildi flood={_flood_remaining():.0f}s",
+            flush=True,
+        )
+        return found
+
+    streak = 0
+    for row, digits in missed:
+        if not client.is_connected():
+            break
+        if _under_flood():
+            print("telegram qidiruv to'xtadi: flood cooldown", flush=True)
+            break
+        try:
+            meta2 = await _resolve_phone(client, digits)
+            if meta2.get("ok") and meta2.get("user") is not None:
+                await _ensure_saved_contact(
+                    client,
+                    meta2["user"],
+                    digits,
+                    str(getattr(row, "name", "") or ""),
+                )
+                await _save_found(row, meta2["user"], digits)
+                streak = 0
+            elif meta2.get("status") == "no_telegram":
+                clean = {
+                    k: v
+                    for k, v in meta2.items()
+                    if k not in ("user", "_privacy", "_imported")
+                }
+                await apply_telegram_meta(row, clean)
+                streak += 1
+            else:
+                clean = {
+                    k: v
+                    for k, v in meta2.items()
+                    if k not in ("user", "_privacy", "_imported")
+                }
+                if clean:
+                    await apply_telegram_meta(row, clean)
+                streak += 1
+                if streak >= 6:
+                    print("telegram qidiruv: keyingi tsiklga qoldi", flush=True)
+                    break
+        except FloodWaitError as exc:
+            wait = int(getattr(exc, "seconds", 0) or 0) + 2
+            _note_flood(wait)
+            print(f"telegram ResolvePhone flood {wait}s", flush=True)
+            break
+        except Exception as exc:
+            logger.warning("resolve_for_send qoldiq %s", exc)
+            break
         await asyncio.sleep(RESOLVE_PAUSE_SEC)
     return found
 
