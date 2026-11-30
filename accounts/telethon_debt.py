@@ -936,12 +936,12 @@ def debtors_pending_telegram(shops, limit: int | None = None) -> list:
 
 async def resolve_pending_on_client(client, debtors) -> int:
     """
-    Telefon daftari kabi bitta importContacts.
+    Avval GetContacts (allaqachon saqlangan), keyin importContacts.
     popular_invites «Telegram yo‘q» qilib yozilmaydi.
     Topilmaganlar sekin resolvePhone bilan qayta tekshiriladi.
     """
     from telethon.errors import FloodWaitError, RPCError
-    from telethon.tl.functions.contacts import ImportContactsRequest
+    from telethon.tl.functions.contacts import GetContactsRequest, ImportContactsRequest
     from telethon.tl.types import InputPhoneContact
 
     rows = []
@@ -970,6 +970,40 @@ async def resolve_pending_on_client(client, debtors) -> int:
         await apply_telegram_meta(row, clean)
         found += 1
         print(f"telegram topildi {row.name}", flush=True)
+
+    # 1) Allaqachon userbot kontaktlarida borlar — FloodWait siz
+    try:
+        book = await client(GetContactsRequest(hash=0))
+        by_phone: dict[str, object] = {}
+        for u in list(getattr(book, "users", None) or []):
+            ph = "".join(
+                ch for ch in str(getattr(u, "phone", "") or "") if ch.isdigit()
+            )
+            if not ph:
+                continue
+            by_phone[ph] = u
+            if ph.startswith("998") and len(ph) == 12:
+                by_phone[ph[-9:]] = u
+            elif len(ph) == 9:
+                by_phone["998" + ph] = u
+        kept = []
+        for row, digits in rows:
+            user = by_phone.get(digits) or by_phone.get(digits[-9:])
+            if user is not None:
+                await _save_found(row, user, digits)
+            else:
+                kept.append((row, digits))
+        rows = kept
+        print(f"telegram contacts match qoldi={len(rows)}", flush=True)
+    except FloodWaitError as exc:
+        wait = min(int(getattr(exc, "seconds", 0) or 0) + 2, 90)
+        print(f"telegram contacts flood {wait}s", flush=True)
+        await asyncio.sleep(wait)
+    except Exception:
+        logger.warning("GetContacts xato", exc_info=True)
+
+    if not rows:
+        return found
 
     async def _import_chunk(chunk, plus: bool):
         by_cid = {}
