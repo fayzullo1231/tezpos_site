@@ -897,8 +897,7 @@ async def _import_user_by_phone(client, phone_n: str, contact_name: str = "") ->
                 wait = int(getattr(exc, "seconds", 0) or 0) + 2
                 _note_flood(wait)
                 logger.warning("FloodWait import %ss", wait)
-                await asyncio.sleep(min(wait, 60))
-                continue
+                return _meta_err("FloodWait")
             except RPCError as exc:
                 logger.warning("import RPC %s", exc)
                 last = _meta_err(str(exc))
