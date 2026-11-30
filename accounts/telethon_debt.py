@@ -64,8 +64,10 @@ def _note_flood(seconds: float = 30) -> None:
     global _flood_until_ts
     import time as _t
 
-    wait = max(5.0, min(float(seconds or 30), 180.0))
+    # Telegram ba’zan 1–2 soat FloodWait beradi — to‘liq kutamiz
+    wait = max(5.0, min(float(seconds or 30), 7200.0))
     _flood_until_ts = max(_flood_until_ts, _t.time() + wait)
+    print(f"telegram flood cooldown {wait:.0f}s", flush=True)
 
 
 def _flood_remaining() -> float:
@@ -723,9 +725,8 @@ async def _resolve_phone(client, phone_n: str) -> dict:
                 wait = int(getattr(exc, "seconds", 0) or 0) + 2
                 _note_flood(wait)
                 logger.warning("FloodWait %ss — kutilyapti", wait)
-                if floods > 1 or wait > 45:
-                    return _meta_err("FloodWait")
-                await asyncio.sleep(min(wait, 60))
+                # Uzoq flood — darhol to‘xtatamiz (qayta urish FloodWait ni uzaytiradi)
+                return _meta_err("FloodWait")
             except RPCError as exc:
                 if _phone_not_occupied(exc):
                     saw_not_occupied = True
