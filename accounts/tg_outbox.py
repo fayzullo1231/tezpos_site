@@ -114,8 +114,14 @@ def reclaim_stale_runs(max_age_sec: float = 90) -> int:
 
 
 def requeue_fail_jobs(limit: int = 40) -> int:
-    """fail/ dagi vaqtinchalik xatolarni qayta urinishga qo‘yadi."""
+    """fail/ dagi vaqtinchalik xatolarni qayta urinishga qo‘yadi.
+
+    pending/popular/flood kabi resolve xatolari FloodWait bo‘roniga olib kelmasin —
+    kamida 20 daqiqa kutib qayta uriniladi.
+    """
     n = 0
+    now = time.time()
+    soft_retry_after = 20 * 60
     for root in _outbox_candidates():
         fail = root / "fail"
         pending = root / "pending"
@@ -142,6 +148,27 @@ def requeue_fail_jobs(limit: int = 40) -> int:
                 )
             ):
                 continue
+            soft = any(
+                x in err
+                for x in (
+                    "pending",
+                    "popular",
+                    "flood",
+                    "tekshiril",
+                    "retry",
+                    "import_retry",
+                    "timeout",
+                    "offline",
+                    "ulanmagan",
+                )
+            )
+            if soft:
+                try:
+                    age = now - path.stat().st_mtime
+                except OSError:
+                    age = soft_retry_after
+                if age < soft_retry_after:
+                    continue
             data.pop("error", None)
             dest = pending / f"{time.time_ns()}_{uuid.uuid4().hex[:8]}.json"
             try:

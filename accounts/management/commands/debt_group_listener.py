@@ -487,8 +487,8 @@ class Command(BaseCommand):
                             await sync_to_async(mark_done)(path)
                 except Exception:
                     logger.exception("outbox drain xato")
-                # Navbat bo‘sh bo‘lsa ham tez tekshir — qarz xabari kechikmasin
-                await asyncio.sleep(0.15)
+                # FloodWait bo‘ronini oldini olish — sekinroq drain
+                await asyncio.sleep(1.2)
 
         async def _recheck_missing():
             """Tekshirilmoqda qotib qolmasin — kontakt qidiruv doimiy."""
@@ -499,7 +499,7 @@ class Command(BaseCommand):
             first = True
             try:
                 while True:
-                    await asyncio.sleep(2 if first else 35)
+                    await asyncio.sleep(8 if first else 90)
                     first = False
                     if box.get("client") is None or not ready.is_set():
                         continue
