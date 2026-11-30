@@ -52,9 +52,9 @@ PLACEHOLDER_NAMES = {"tezpos", "qarz", "mijoz", "tp"}
 RESOLVE_PAUSE_SEC = 12.0
 SEND_PAUSE_SEC = 2.0
 IMPORT_CHUNK = 1  # bittalab import — yangi raqam kontaktga saqlansin
-PENDING_RESOLVE_LIMIT = 8
-IMPORT_RETRY_WAIT_SEC = 18.0
-IMPORT_BETWEEN_SEC = 22.0
+PENDING_RESOLVE_LIMIT = 5
+IMPORT_RETRY_WAIT_SEC = 25.0
+IMPORT_BETWEEN_SEC = 40.0
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
@@ -902,70 +902,72 @@ async def _import_user_by_phone(client, phone_n: str, contact_name: str = "") ->
                 return meta
         return None
 
-    # Avval +998 format (Telegram shuni yaxshi qabul qiladi)
-    ordered = []
-    for p in phones:
-        if p not in ordered:
-            ordered.append(p)
-
-    for idx, phone in enumerate(ordered):
-        if idx:
-            await asyncio.sleep(2)
-        client_id = random.randint(1, 0x7FFFFFFF)
-        for attempt in range(4):
-            contact = InputPhoneContact(
-                client_id=client_id,
-                phone=phone,
-                first_name=first,
-                last_name="",
-            )
-            try:
-                result = await client(ImportContactsRequest([contact]))
-            except FloodWaitError as exc:
-                wait = int(getattr(exc, "seconds", 0) or 0) + 2
-                _note_flood(wait)
-                logger.warning("FloodWait import %ss", wait)
-                return _meta_err("FloodWait")
-            except RPCError as exc:
-                logger.warning("import RPC %s", exc)
-                last = _meta_err(str(exc))
-                break
-            user = _user_from_import(result)
-            _found, retry, popular = _parse_import(
-                result, {client_id: (digits or phone, phone)}
-            )
-            if user is None and _found:
-                user = _found[0][1]
-            if user is not None:
-                meta = _meta_ok(user)
-                meta["_imported"] = True
-                await _ensure_saved_contact(client, user, phone, first)
-                print(f"telegram import ok {first} {digits}", flush=True)
-                return meta
-            if retry:
-                saw_retry = True
-                print(
-                    f"telegram import retry {first} {digits} urinish={attempt+1}",
-                    flush=True,
-                )
-                await asyncio.sleep(IMPORT_RETRY_WAIT_SEC)
-                # retry dan keyin kontaktlar daftarini tekshir
-                matched = await _match_from_book()
-                if matched:
-                    print(f"telegram import book {first} {digits}", flush=True)
-                    return matched
-                continue
-            if popular:
-                saw_popular = True
-                matched = await _match_from_book()
-                if matched:
-                    return matched
-            else:
-                saw_empty = True
+    # Faqat +998XXXXXXXXX — bittalab, 2 urinish
+    phone = ("+" + digits) if digits else (phones[0] if phones else "")
+    if not phone:
+        return _meta_err("Telefon yo‘q")
+    client_id = random.randint(1, 0x7FFFFFFF)
+    for attempt in range(2):
+        contact = InputPhoneContact(
+            client_id=client_id,
+            phone=phone,
+            first_name=first,
+            last_name="",
+        )
+        try:
+            result = await client(ImportContactsRequest([contact]))
+        except FloodWaitError as exc:
+            wait = int(getattr(exc, "seconds", 0) or 0) + 2
+            _note_flood(wait)
+            logger.warning("FloodWait import %ss", wait)
+            return _meta_err("FloodWait")
+        except RPCError as exc:
+            logger.warning("import RPC %s", exc)
+            last = _meta_err(str(exc))
             break
-        matched = await _match_from_book()
-        if matched:
-            return matched
+        user = _user_from_import(result)
+        _found, retry, popular = _parse_import(
+            result, {client_id: (digits or phone, phone)}
+        )
+        if user is None and _found:
+            user = _found[0][1]
+        if user is not None:
+            meta = _meta_ok(user)
+            meta["_imported"] = True
+            await _ensure_saved_contact(client, user, phone, first)
+            print(f"telegram import ok {first} {digits}", flush=True)
+            return meta
+        if retry:
+            saw_retry = True
+            print(
+                f"telegram import retry {first} {digits} urinish={attempt+1}",
+                flush=True,
+            )
+            await asyncio.sleep(IMPORT_RETRY_WAIT_SEC)
+            matched = await _match_from_book()
+            if matched:
+                print(f"telegram import book {first} {digits}", flush=True)
+                return matched
+            continue
+        if popular:
+            saw_popular = True
+            matched = await _match_from_book()
+            if matched:
+                return matched
+        else:
+            saw_empty = True
+        break
+    matched = await _match_from_book()
+    if matched:
+        return matched
+    # Import bermasa — ResolvePhone (flood bo‘lmasa)
+    if not _under_flood():
+        resolved = await _resolve_phone(client, digits)
+        if resolved.get("ok") and resolved.get("user") is not None:
+            await _ensure_saved_contact(client, resolved["user"], digits, first)
+            resolved["_imported"] = True
+            print(f"telegram resolve ok {first} {digits}", flush=True)
+            return resolved
     if saw_popular:
         return _meta_err("popular")
     if saw_retry:
