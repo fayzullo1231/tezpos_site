@@ -49,10 +49,12 @@ MSG_OVERDUE = (
 PLACEHOLDER_NAMES = {"tezpos", "qarz", "mijoz", "tp"}
 
 # Telegram: resolvePhone — FloodWait bo‘lmasin (sekinroq)
-RESOLVE_PAUSE_SEC = 8.0
+RESOLVE_PAUSE_SEC = 12.0
 SEND_PAUSE_SEC = 2.0
 IMPORT_CHUNK = 1  # bittalab import — yangi raqam kontaktga saqlansin
-PENDING_RESOLVE_LIMIT = 12
+PENDING_RESOLVE_LIMIT = 8
+IMPORT_RETRY_WAIT_SEC = 18.0
+IMPORT_BETWEEN_SEC = 22.0
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
@@ -864,27 +866,53 @@ async def _ensure_saved_contact(client, user, phone: str = "", name: str = "") -
 
 async def _import_user_by_phone(client, phone_n: str, contact_name: str = "") -> dict:
     """
-    Bitta raqamni kontakt qilib oladi.
-    popular_invites «Telegram yo‘q» emas — ko‘p odam saqlagan raqam.
-    Kontakt saqlanadi, aks holda xabar chatga tushmaydi.
+    Bitta raqamni kontaktga yozadi (ImportContacts).
+    retry_contacts — biroz kutib qayta urinadi (bo‘sh deb yozilmaydi).
     """
     from telethon.errors import FloodWaitError, RPCError
-    from telethon.tl.functions.contacts import ImportContactsRequest
+    from telethon.tl.functions.contacts import GetContactsRequest, ImportContactsRequest
     from telethon.tl.types import InputPhoneContact
 
+    digits = _uz_phone_digits(phone_n)
     phones = _phone_variants(phone_n)
     if not phones:
         return _meta_err("Telefon yo‘q")
     first = (contact_name or "").strip()[:32] or "Mijoz"
     saw_popular = False
+    saw_retry = False
     saw_empty = False
     last = _meta_err("Telegram vaqtincha topilmadi")
 
-    for idx, phone in enumerate(phones):
+    async def _match_from_book() -> dict | None:
+        """Import dan keyin GetContacts — ba’zan telefon bilan chiqadi."""
+        if not digits:
+            return None
+        try:
+            book = await client(GetContactsRequest(hash=0))
+        except Exception:
+            return None
+        for u in list(getattr(book, "users", None) or []):
+            ph = "".join(ch for ch in str(getattr(u, "phone", "") or "") if ch.isdigit())
+            if not ph:
+                continue
+            if ph == digits or ph.endswith(digits[-9:]) or digits.endswith(ph[-9:]):
+                meta = _meta_ok(u)
+                meta["_imported"] = True
+                await _ensure_saved_contact(client, u, digits, first)
+                return meta
+        return None
+
+    # Avval +998 format (Telegram shuni yaxshi qabul qiladi)
+    ordered = []
+    for p in phones:
+        if p not in ordered:
+            ordered.append(p)
+
+    for idx, phone in enumerate(ordered):
         if idx:
-            await asyncio.sleep(RESOLVE_PAUSE_SEC)
+            await asyncio.sleep(2)
         client_id = random.randint(1, 0x7FFFFFFF)
-        for attempt in range(2):
+        for attempt in range(4):
             contact = InputPhoneContact(
                 client_id=client_id,
                 phone=phone,
@@ -903,40 +931,45 @@ async def _import_user_by_phone(client, phone_n: str, contact_name: str = "") ->
                 last = _meta_err(str(exc))
                 break
             user = _user_from_import(result)
-            if user is None:
-                _found, retry, popular = _parse_import(
-                    result, {client_id: (_uz_phone_digits(phone_n) or phone, phone)}
-                )
-                if _found:
-                    user = _found[0][1]
-                elif retry and attempt == 0:
-                    await asyncio.sleep(3)
-                    continue
-                elif popular:
-                    saw_popular = True
-                else:
-                    saw_empty = True
+            _found, retry, popular = _parse_import(
+                result, {client_id: (digits or phone, phone)}
+            )
+            if user is None and _found:
+                user = _found[0][1]
             if user is not None:
                 meta = _meta_ok(user)
                 meta["_imported"] = True
                 await _ensure_saved_contact(client, user, phone, first)
+                print(f"telegram import ok {first} {digits}", flush=True)
                 return meta
-            # Import bo‘sh — get_entity(+998…) ba’zan topadi
-            for ent_phone in (phone, "+" + _uz_phone_digits(phone_n) if _uz_phone_digits(phone_n) else ""):
-                if not ent_phone:
-                    continue
-                try:
-                    ent = await client.get_entity(ent_phone)
-                    if ent is not None:
-                        meta = _meta_ok(ent)
-                        meta["_imported"] = True
-                        await _ensure_saved_contact(client, ent, phone, first)
-                        return meta
-                except Exception:
-                    pass
+            if retry:
+                saw_retry = True
+                print(
+                    f"telegram import retry {first} {digits} urinish={attempt+1}",
+                    flush=True,
+                )
+                await asyncio.sleep(IMPORT_RETRY_WAIT_SEC)
+                # retry dan keyin kontaktlar daftarini tekshir
+                matched = await _match_from_book()
+                if matched:
+                    print(f"telegram import book {first} {digits}", flush=True)
+                    return matched
+                continue
+            if popular:
+                saw_popular = True
+                matched = await _match_from_book()
+                if matched:
+                    return matched
+            else:
+                saw_empty = True
             break
+        matched = await _match_from_book()
+        if matched:
+            return matched
     if saw_popular:
         return _meta_err("popular")
+    if saw_retry:
+        return _meta_err("retry")
     if saw_empty:
         return _meta_err("import_empty")
     return last
@@ -1001,7 +1034,7 @@ async def _resolve_phone_for_send(client, phone_n: str, contact_name: str = "") 
 
 
 def debtors_pending_telegram(shops, limit: int | None = None) -> list:
-    """Tekshirilmoqda / xato / eski topilmadi — qayta kontakt qidiriladi."""
+    """Tekshirilmoqda / xato / eski topilmadi — bittalab kontaktga yoziladi."""
     from datetime import timedelta
 
     from django.db.models import F, Q
@@ -1011,19 +1044,17 @@ def debtors_pending_telegram(shops, limit: int | None = None) -> list:
     keys = sorted({str(s or "").strip().lower() for s in (shops or []) if str(s or "").strip()})
     if not keys:
         return []
-    stale_miss = timezone.now() - timedelta(minutes=45)
-    fresh_err = timezone.now() - timedelta(minutes=3)
+    # Ok bo‘lmagan hammasi; faqat juda yangi tekshirilganlarni (90s) o‘tkazib yuboramiz
+    cool = timezone.now() - timedelta(seconds=90)
     return list(
         ClientDebtor.objects.filter(shop_key__in=keys, is_active=True)
         .exclude(phone="")
         .exclude(telegram_status="ok")
         .exclude(telegram_status="no_phone")
         .filter(
-            Q(telegram_status="")
-            | Q(telegram_status="error", telegram_checked_at__isnull=True)
-            | Q(telegram_status="error", telegram_checked_at__lt=fresh_err)
-            | Q(telegram_status="no_telegram", telegram_checked_at__isnull=True)
-            | Q(telegram_status="no_telegram", telegram_checked_at__lt=stale_miss)
+            Q(telegram_checked_at__isnull=True)
+            | Q(telegram_checked_at__lt=cool)
+            | Q(telegram_status="")
         )
         .order_by(F("telegram_checked_at").asc(nulls_first=True), "id")[: max(1, limit)]
     )
@@ -1148,7 +1179,7 @@ async def resolve_pending_on_client(client, debtors) -> int:
             if import_fail_streak >= 8:
                 print("telegram import: keyingi tsiklga qoldi", flush=True)
                 break
-        await asyncio.sleep(RESOLVE_PAUSE_SEC)
+        await asyncio.sleep(IMPORT_BETWEEN_SEC)
 
     # 3) Faqat ResolvePhone flood yo‘q bo‘lsa
     if _under_flood():
