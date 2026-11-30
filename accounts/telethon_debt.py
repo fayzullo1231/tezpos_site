@@ -1100,16 +1100,13 @@ async def resolve_pending_on_client(client, debtors) -> int:
     if not rows:
         return found
 
-    # 2) Yangi raqamlar — bittalab ImportContacts (kontaktga yozadi)
+    # 2) Yangi raqamlar — bittalab ImportContacts (kontaktga yozadi).
+    # ResolvePhone FloodWait bo‘lsa ham Import ishlashi mumkin.
     print(f"telegram yangi raqamlar import={len(rows)}", flush=True)
+    import_fail_streak = 0
     for row, digits in rows:
         if not client.is_connected():
             break
-        if _under_flood():
-            left = _flood_remaining()
-            print(f"telegram flood cooldown {left:.0f}s — keyinroq", flush=True)
-            missed.append((row, digits))
-            continue
         try:
             meta2 = await _import_user_by_phone(
                 client, digits, str(getattr(row, "name", "") or "")
@@ -1119,8 +1116,7 @@ async def resolve_pending_on_client(client, debtors) -> int:
             _note_flood(wait)
             print(f"telegram import flood {wait}s", flush=True)
             missed.append((row, digits))
-            await asyncio.sleep(min(wait, 60))
-            continue
+            break
         except Exception as exc:
             logger.warning("import yangi raqam %s", exc)
             missed.append((row, digits))
@@ -1128,6 +1124,7 @@ async def resolve_pending_on_client(client, debtors) -> int:
             continue
         if meta2.get("ok") and meta2.get("user") is not None:
             await _save_found(row, meta2["user"], digits)
+            import_fail_streak = 0
         elif meta2.get("status") == "no_telegram":
             clean = {
                 k: v
@@ -1135,7 +1132,9 @@ async def resolve_pending_on_client(client, debtors) -> int:
                 if k not in ("user", "_privacy", "_imported")
             }
             await apply_telegram_meta(row, clean)
+            import_fail_streak = 0
         else:
+            err = str(meta2.get("error") or "").lower()
             clean = {
                 k: v
                 for k, v in meta2.items()
@@ -1144,9 +1143,15 @@ async def resolve_pending_on_client(client, debtors) -> int:
             if clean:
                 await apply_telegram_meta(row, clean)
             missed.append((row, digits))
+            if "flood" in err:
+                break
+            import_fail_streak += 1
+            if import_fail_streak >= 8:
+                print("telegram import: keyingi tsiklga qoldi", flush=True)
+                break
         await asyncio.sleep(RESOLVE_PAUSE_SEC)
 
-    # 3) Faqat flood yo‘q bo‘lsa ResolvePhone (sekin)
+    # 3) Faqat ResolvePhone flood yo‘q bo‘lsa
     if _under_flood():
         print(
             f"telegram ResolvePhone o'tkazib yuborildi flood={_flood_remaining():.0f}s",
