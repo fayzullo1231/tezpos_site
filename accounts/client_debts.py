@@ -2183,6 +2183,69 @@ def api_client_debt_adjust(request):
     )
 
 
+@csrf_exempt
+@require_http_methods(["POST", "OPTIONS"])
+def api_client_debts_notify(request):
+    """POS rasxod / maxsus xabar — qarzdorlar Telegram guruhiga (userbot)."""
+    if request.method == "OPTIONS":
+        return _cors(JsonResponse({"ok": True}))
+    try:
+        shop = _token_shop(request)
+    except PermissionError as exc:
+        return _cors(JsonResponse({"error": str(exc)}, status=401))
+    body = _json_body(request)
+    message = str(body.get("message") or body.get("text") or "").strip()
+    if not message:
+        cat = str(body.get("category") or "").strip()
+        party = str(body.get("party") or "").strip()
+        note = str(body.get("note") or "").strip()
+        pay = str(body.get("pay") or body.get("payment") or "").strip()
+        amt = _dec(body.get("amount"))
+        esc = lambda s: html.escape(str(s or ""), quote=False)
+        lines = ["💸 <b>Rasxod</b>"]
+        if cat:
+            lines.append(f"Toifa: <b>{esc(cat)}</b>")
+        if party:
+            lines.append(f"Kim: <b>{esc(party)}</b>")
+        if amt > 0:
+            lines.append(f"Summa: <b>{_fmt_money(amt)}</b> so‘m")
+        if pay:
+            lines.append(f"To‘lov: {esc(pay)}")
+        if note:
+            lines.append(f"Izoh: {esc(note)}")
+        lines.append(_fmt_dt(timezone.now()))
+        message = "\n".join(lines)
+    if not message:
+        return _cors(JsonResponse({"ok": False, "error": "Matn yo‘q"}, status=400))
+    link = debt_group_link(shop)
+    if not link:
+        return _cors(
+            JsonResponse({"ok": False, "error": "Qarzdorlar guruh bog‘lanmagan"}, status=400)
+        )
+    if not telethon_configured(shop):
+        return _cors(
+            JsonResponse({"ok": False, "error": "Userbot sozlanmagan"}, status=400)
+        )
+    res = send_group_message(link, message, shop_key=shop)
+    ok = bool(res.get("ok"))
+    return _cors(
+        JsonResponse(
+            {
+                "ok": ok,
+                "queued": bool(res.get("queued")),
+                "sms": {
+                    "ok": ok,
+                    "channel": "telegram",
+                    "telegram_ok": ok,
+                    "queued": bool(res.get("queued")),
+                    "error": res.get("error") or "",
+                },
+                "error": res.get("error") or ("" if ok else "Yuborilmadi"),
+            }
+        )
+    )
+
+
 @require_GET
 def public_client_debt_check(request, shop, pk):
     from sales.public_check import _logo_url
