@@ -988,6 +988,74 @@ class CostedProfitTests(SimpleTestCase):
         self.assertAlmostEqual(rows[0]["qty_wholesale"], 0)
 
 
+class CostHistoryPeriodTests(SimpleTestCase):
+    def test_cost_at_uses_last_receipt_after_timeline_end(self):
+        from decimal import Decimal
+
+        from accounts.cost_history import cost_at
+
+        # Kirimlar: t=100 → 3000, t=200 → 3200; sotuv t=500 → 3200
+        timeline = {"p1": ([100.0, 200.0], [Decimal("3000"), Decimal("3200")])}
+        self.assertEqual(cost_at(timeline, "p1", 150.0), Decimal("3000"))
+        self.assertEqual(cost_at(timeline, "p1", 200.0), Decimal("3200"))
+        self.assertEqual(cost_at(timeline, "p1", 500.0), Decimal("3200"))
+
+    def test_period_avg_cost_from_sale_unit_costs(self):
+        """Excel/tops tannarx — davrdagi chek unit_cost o‘rtachasi, katalog emas."""
+        from datetime import date
+
+        from accounts.views import _map_product, _product_sales_stats
+
+        p = _map_product(
+            {
+                "id": "p1",
+                "name": "X",
+                "price": 5000,
+                "cost_price": 9999,  # katalog eskirgan
+                "wholesale_price": 4500,
+            }
+        )
+        sales = {
+            "s1": {
+                "id": "s1",
+                "completed_at": "2026-09-01T12:00:00+05:00",
+                "items": [
+                    {
+                        "product_id": "p1",
+                        "quantity": 10,
+                        "unit_price": 5000,
+                        "unit_cost": 3000,
+                        "total": 50000,
+                    }
+                ],
+            },
+            "s2": {
+                "id": "s2",
+                "completed_at": "2026-09-01T14:00:00+05:00",
+                "items": [
+                    {
+                        "product_id": "p1",
+                        "quantity": 10,
+                        "unit_price": 5000,
+                        "unit_cost": 3200,
+                        "total": 50000,
+                    }
+                ],
+            },
+        }
+        rows, _ = _product_sales_stats(
+            sales,
+            {"p1": p},
+            {},
+            [],
+            period_start=date(2026, 9, 1),
+            period_end=date(2026, 9, 1),
+            prefer_txn_total=True,
+        )
+        self.assertAlmostEqual(rows[0]["cost"], 3100.0)
+        self.assertAlmostEqual(rows[0]["cost_total"], 62000.0)
+
+
 class ProfitMarginRegressionTests(SimpleTestCase):
     """Foyda/marja: profit = tushum - tannarx; marja = foyda / tushum × 100."""
 

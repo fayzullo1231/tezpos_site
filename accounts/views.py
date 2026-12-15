@@ -5895,6 +5895,7 @@ def _product_sales_stats(
     product_rev_sell: dict[str, Decimal] = defaultdict(Decimal)
     product_rev_optom: dict[str, Decimal] = defaultdict(Decimal)
     product_qty_return: dict[str, Decimal] = defaultdict(Decimal)
+    product_cost_basis_qty: dict[str, Decimal] = defaultdict(Decimal)
     product_daily: dict[str, dict[str, dict]] = defaultdict(dict)
     product_meta: dict[str, dict] = {}
     last_sale: dict[str, datetime] = dict(seed_last_sale or {})
@@ -6011,6 +6012,8 @@ def _product_sales_stats(
             product_rev[pid] += line_rev
             product_cost[pid] += line_cost
             product_profit[pid] += line_profit
+            if line_cost > 0 and qty > 0:
+                product_cost_basis_qty[pid] += qty
             if is_selling:
                 product_qty_sell[pid] += qty
                 product_rev_sell[pid] += line_rev
@@ -6119,7 +6122,12 @@ def _product_sales_stats(
             profit_sell = Decimal("0")
         if profit_optom < 0:
             profit_optom = Decimal("0")
-        cost_unit = float(meta.get("cost") or 0)
+        # Tanlangan davrdagi o‘rtacha tannarx (kirim tarixi / chek unit_cost)
+        basis_qty = product_cost_basis_qty.get(pid) or Decimal("0")
+        if basis_qty > 0 and cost_total > 0:
+            cost_unit = float((cost_total / basis_qty).quantize(Decimal("0.01")))
+        else:
+            cost_unit = float(meta.get("cost") or 0)
         selling_show = float(meta.get("selling") or 0)
         wholesale_show = float(meta.get("wholesale") or 0)
 
@@ -6741,7 +6749,7 @@ def _build_top_products_pack(
     if include_unsold:
         fast = False
     mode = "f" if fast else ("u" if include_unsold else "x")
-    pack_key = f"{memo_prefix}|topspack21|{start}|{end}|{limit}|{mode}|{channel}"
+    pack_key = f"{memo_prefix}|topspack22|{start}|{end}|{limit}|{mode}|{channel}"
     cached = _TEZPOS_MEMO.get(pack_key)
     today = timezone.localdate()
     cache_ttl = _stats_cache_ttl(end, today, fast=fast)
@@ -6916,6 +6924,19 @@ def _build_top_products_pack(
             detail_pids,
             timeout=12.0 if fast else 16.0,
         )
+
+    # Tanlangan sana bo‘yicha tannarx: kirim tarixidan sotuv paytidagi narx
+    try:
+        from . import cost_history as _cost_hist
+
+        _cost_hist.ensure_timeline(token, server, wait=10.0 if fast else 16.0)
+        for _sid, _detail in list(details_map.items()):
+            if isinstance(_detail, dict):
+                details_map[_sid] = (
+                    _cost_hist.annotate_sales(_detail, token, server) or _detail
+                )
+    except Exception:
+        pass
 
     product_summary: dict = {}
     top_products, product_summary = _product_sales_stats(
