@@ -7056,59 +7056,9 @@ def cabinet_top_export(request):
         or sort_mode == "idle_desc"
     )
 
-    memo_prefix = f"{server}|{(token or '')[-12:]}"
-    pack = _peek_cached_top_pack(memo_prefix, start, end, channel="all")
-    if not pack:
-        pack = _build_top_products_pack(
-            token,
-            server,
-            start=start,
-            end=end,
-            limit=_TOP_LIMIT_ALL,
-            channel="all",
-            include_unsold=include_unsold,
-            fast=True,
-        )
-    if pack.get("error") == "auth":
-        clear_tezpos_session(request)
-        return redirect("login")
-    if pack.get("error") or not (pack.get("topProducts") or []):
-        # To‘liq qayta urinish (sekinroq) — baribir 502 o‘rniga natija
-        pack2 = _build_top_products_pack(
-            token,
-            server,
-            start=start,
-            end=end,
-            limit=_TOP_LIMIT_ALL,
-            channel="all",
-            include_unsold=include_unsold,
-            fast=False,
-        )
-        if pack2.get("error") == "auth":
-            clear_tezpos_session(request)
-            return redirect("login")
-        if not pack2.get("error") and (pack2.get("topProducts") or []):
-            pack = pack2
-        elif pack.get("error") and not (pack.get("topProducts") or []):
-            return HttpResponse(
-                "Excel uchun ma’lumot yuklanmadi. Avval 'Sotuv analitikasi' sahifasida "
-                "ma’lumot to‘liq chiqsin, so‘ng qayta yuklang.\n"
-                f"Xato: {pack.get('error')}",
-                status=503,
-                content_type="text/plain; charset=utf-8",
-            )
-
-    rows = _prepare_top_rows_for_view(
-        pack.get("topProducts") or [],
-        channel=channel,
-        status_filter=status_filter,
-        sort=sort_mode,
-        limit=limit,
-    )
-    kirim_id, kirim_name = _stock_in_qty_maps(
-        token, server, start, end, timeout=22, max_pages=40
-    )
-    date_label = _tops_date_label(start, end)
+    # Har bir kun alohida (max 62 kun — brauzer Excel afzal)
+    if (end - start).days > 61:
+        end = start + timedelta(days=61)
 
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font
@@ -7133,32 +7083,81 @@ def cabinet_top_export(request):
     for cell in ws[1]:
         cell.font = Font(bold=True)
 
-    for row in rows:
-        pid = str(row.get("id") or row.get("product_id") or "").strip()
-        name = (row.get("name") or "").strip()
-        kirim = 0.0
-        if pid and pid in kirim_id:
-            kirim = kirim_id[pid]
-        elif name and name.casefold() in kirim_name:
-            kirim = kirim_name[name.casefold()]
-        # Hozircha qaytarish API yo‘q — bo‘lmasa "-"
-        cust_ret = _tops_excel_dash(row.get("qty_return") or row.get("return_qty"))
-        sup_ret = _tops_excel_dash(row.get("qty_supplier_return"))
-        ws.append(
-            [
-                date_label,
-                name,
-                float(row.get("selling") or row.get("selling_price") or 0),
-                float(row.get("wholesale") or row.get("wholesale_price") or 0),
-                float(row.get("qty_selling") or 0),
-                float(row.get("qty_wholesale") or 0),
-                float(row.get("profit_selling") or 0),
-                float(row.get("profit_wholesale") or 0),
-                float(kirim),
-                cust_ret,
-                sup_ret,
-            ]
+    day = start
+    while day <= end:
+        pack = _build_top_products_pack(
+            token,
+            server,
+            start=day,
+            end=day,
+            limit=_TOP_LIMIT_ALL,
+            channel="all",
+            include_unsold=False,
+            fast=True,
         )
+        if pack.get("error") == "auth":
+            clear_tezpos_session(request)
+            return redirect("login")
+        rows = _prepare_top_rows_for_view(
+            pack.get("topProducts") or [],
+            channel=channel,
+            status_filter=status_filter if status_filter != "all" else "sold",
+            sort=sort_mode,
+            limit=_TOP_LIMIT_ALL,
+        )
+        kirim_id, kirim_name = _stock_in_qty_maps(
+            token, server, day, day, timeout=14, max_pages=20
+        )
+        seen: set[str] = set()
+        for row in rows:
+            pid = str(row.get("id") or row.get("product_id") or "").strip()
+            name = (row.get("name") or "").strip()
+            kirim = 0.0
+            if pid and pid in kirim_id:
+                kirim = kirim_id[pid]
+            elif name and name.casefold() in kirim_name:
+                kirim = kirim_name[name.casefold()]
+            qs = float(row.get("qty_selling") or 0)
+            qw = float(row.get("qty_wholesale") or 0)
+            if qs <= 0 and qw <= 0 and kirim <= 0:
+                continue
+            if pid:
+                seen.add(pid)
+            ws.append(
+                [
+                    day.isoformat(),
+                    name,
+                    float(row.get("selling") or row.get("selling_price") or 0),
+                    float(row.get("wholesale") or row.get("wholesale_price") or 0),
+                    qs,
+                    qw,
+                    float(row.get("profit_selling") or 0),
+                    float(row.get("profit_wholesale") or 0),
+                    float(kirim),
+                    _tops_excel_dash(row.get("qty_return") or row.get("return_qty")),
+                    _tops_excel_dash(row.get("qty_supplier_return")),
+                ]
+            )
+        for pid, kqty in kirim_id.items():
+            if pid in seen or float(kqty or 0) <= 0:
+                continue
+            # Nom: by_name teskarisi yo‘q — id bilan
+            ws.append(
+                [
+                    day.isoformat(),
+                    pid,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    float(kqty),
+                    "-",
+                    "-",
+                ]
+            )
+        day += timedelta(days=1)
 
     ws.column_dimensions["A"].width = 24
     ws.column_dimensions["B"].width = 36

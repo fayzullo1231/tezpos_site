@@ -1967,62 +1967,119 @@
     topsExportBtn.href = `${data.topExportUrl}?${qs}`;
   };
 
-  const topsExportDateLabel = () =>
-    topsFrom === topsTo ? topsFrom : `${topsFrom} — ${topsTo}`;
-
   const topsExportDashRet = (n) => {
     const v = Number(n || 0);
     return v === 0 || !Number.isFinite(v) ? "-" : v;
   };
 
-  const fetchKirimMaps = async () => {
+  const topsExportDayList = () => {
+    const start = parseIso(topsFrom);
+    const end = parseIso(topsTo) || start;
+    const days = [];
+    if (!start) return days;
+    let cur = startOfDay(start);
+    const last = startOfDay(end || start);
+    while (cur && last && dayTime(cur) <= dayTime(last)) {
+      days.push(toIso(cur));
+      cur = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + 1);
+    }
+    return days;
+  };
+
+  const fetchDayTopProducts = async (dayIso) => {
+    if (!data.topStatsUrl) return [];
+    const qs = new URLSearchParams({
+      from: dayIso,
+      to: dayIso,
+      limit: "all",
+      channel: "all",
+    });
+    const res = await fetch(`${data.topStatsUrl}?${qs}`, {
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) throw new Error(`Sotuv ${dayIso}: HTTP ${res.status}`);
+    const j = await res.json();
+    if (j && j.error) throw new Error(String(j.error));
+    return Array.isArray(j.topProducts) ? j.topProducts : [];
+  };
+
+  const fetchDayKirimMaps = async (dayIso) => {
     const byId = {};
     const byName = {};
-    const url = data.stockInPeriodUrl || "";
-    if (!url) return { byId, byName };
+    const names = {};
+    if (!data.stockInUrl) return { byId, byName, names };
     try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 45000);
       const res = await fetch(
-        `${url}?from=${encodeURIComponent(topsFrom)}&to=${encodeURIComponent(topsTo)}`,
-        { credentials: "same-origin", headers: { Accept: "application/json" }, signal: ctrl.signal }
+        `${data.stockInUrl}?date=${encodeURIComponent(dayIso)}&fast=1`,
+        { credentials: "same-origin", headers: { Accept: "application/json" } }
       );
-      clearTimeout(t);
-      if (!res.ok) return { byId, byName };
+      if (!res.ok) return { byId, byName, names };
       const j = await res.json();
-      Object.assign(byId, j.by_id || {});
-      Object.assign(byName, j.by_name || {});
+      (j.products || []).forEach((p) => {
+        if (!p || typeof p !== "object") return;
+        const pid = String(p.id || p.product_id || "").trim();
+        const name = String(p.name || "").trim();
+        const qty = Number(p.qty || 0);
+        if (pid) {
+          byId[pid] = (byId[pid] || 0) + qty;
+          if (name) names[pid] = name;
+        }
+        if (name) byName[name.toLowerCase()] = (byName[name.toLowerCase()] || 0) + qty;
+      });
     } catch (_e) {
-      /* kirim bo‘sh qoladi */
+      /* kunlik kirim yo‘q */
     }
-    return { byId, byName };
+    return { byId, byName, names };
+  };
+
+  const mapPool = async (items, limit, fn) => {
+    const out = new Array(items.length);
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) || 1 }, async () => {
+      while (idx < items.length) {
+        const i = idx++;
+        out[i] = await fn(items[i], i);
+      }
+    });
+    await Promise.all(workers);
+    return out;
   };
 
   const downloadTopsExcel = async (e) => {
     if (e) e.preventDefault();
     if (typeof XLSX === "undefined") {
-      // Kutubxona yo‘q — server export (kesh/fast)
       if (topsExportBtn?.href) window.location.href = topsExportBtn.href;
       return;
     }
-    const raw = topsRawProducts.length
-      ? topsRawProducts
-      : Array.isArray(data.topProducts)
-        ? data.topProducts
-        : [];
-    const rows = _prepareClientTopRows(raw);
-    if (!rows.length) {
-      alert("Avval ma’lumot yuklansin (To‘liq cheklar tugaguncha kuting), so‘ng Excel yuklang.");
+    if (!data.topStatsUrl) {
+      alert("Excel uchun API manzili yo‘q.");
+      return;
+    }
+    const days = topsExportDayList();
+    if (!days.length) {
+      alert("Sana tanlang.");
       return;
     }
     if (topsExportBtn) {
       topsExportBtn.classList.add("is-busy");
       topsExportBtn.setAttribute("aria-disabled", "true");
-      topsExportBtn.textContent = "Yuklanmoqda…";
+      topsExportBtn.textContent = `Yuklanmoqda… 0/${days.length}`;
     }
     try {
-      const { byId, byName } = await fetchKirimMaps();
-      const dateLabel = topsExportDateLabel();
+      let done = 0;
+      const dayPacks = await mapPool(days, 3, async (dayIso) => {
+        const [products, kirim] = await Promise.all([
+          fetchDayTopProducts(dayIso),
+          fetchDayKirimMaps(dayIso),
+        ]);
+        done += 1;
+        if (topsExportBtn) {
+          topsExportBtn.textContent = `Yuklanmoqda… ${done}/${days.length}`;
+        }
+        return { dayIso, products, kirim };
+      });
+
       const headers = [
         "Sana",
         "Mahsulot",
@@ -2036,30 +2093,72 @@
         "Mijoz qaytarishi",
         "Ta'minotchiga qaytarish",
       ];
-      const body = rows.map((r) => {
-        const pid = String(r.id || r.product_id || "").trim();
-        const name = String(r.name || "").trim();
-        let kirim = 0;
-        if (pid && byId[pid] != null) kirim = Number(byId[pid] || 0);
-        else if (name && byName[name.toLowerCase()] != null)
-          kirim = Number(byName[name.toLowerCase()] || 0);
-        return [
-          dateLabel,
-          name,
-          Math.round(Number(r.selling || r.selling_price || 0) * 100) / 100,
-          Math.round(Number(r.wholesale || r.wholesale_price || 0) * 100) / 100,
-          Number(r.qty_selling || 0),
-          Number(r.qty_wholesale || 0),
-          Math.round(Number(r.profit_selling || 0)),
-          Math.round(Number(r.profit_wholesale || 0)),
-          kirim,
-          topsExportDashRet(r.qty_return || r.return_qty),
-          topsExportDashRet(r.qty_supplier_return),
-        ];
+      const body = [];
+      const ch = topsChannelParam();
+      const f = topsFilterParam();
+
+      dayPacks.forEach(({ dayIso, products, kirim }) => {
+        const seen = new Set();
+        let list = (products || []).slice();
+        if (ch !== "all") {
+          list = list
+            .map((r) => projectRowChannel(r, ch))
+            .filter((r) => r.sold_in_period || Number(r.qty || 0) > 0);
+        }
+        if (f === "sold") list = list.filter((r) => r.sold_in_period || Number(r.qty || 0) > 0);
+        else if (f === "unsold") list = list.filter((r) => !r.sold_in_period);
+        else if (f === "never") list = list.filter((r) => r.status === "never");
+        list = sortTopRows(list, topsSortParam());
+
+        list.forEach((r) => {
+          const pid = String(r.id || r.product_id || "").trim();
+          const name = String(r.name || "").trim();
+          let k = 0;
+          if (pid && kirim.byId[pid] != null) k = Number(kirim.byId[pid] || 0);
+          else if (name && kirim.byName[name.toLowerCase()] != null)
+            k = Number(kirim.byName[name.toLowerCase()] || 0);
+          const qs = Number(r.qty_selling || 0);
+          const qw = Number(r.qty_wholesale || 0);
+          if (qs <= 0 && qw <= 0 && k <= 0 && f !== "unsold" && f !== "never") return;
+          if (pid) seen.add(pid);
+          if (name) seen.add("n:" + name.toLowerCase());
+          body.push([
+            dayIso,
+            name,
+            Math.round(Number(r.selling || r.selling_price || 0) * 100) / 100,
+            Math.round(Number(r.wholesale || r.wholesale_price || 0) * 100) / 100,
+            qs,
+            qw,
+            Math.round(Number(r.profit_selling || 0)),
+            Math.round(Number(r.profit_wholesale || 0)),
+            k,
+            topsExportDashRet(r.qty_return || r.return_qty),
+            topsExportDashRet(r.qty_supplier_return),
+          ]);
+        });
+
+        // Faqat kirim bo‘lgan, o‘sha kuni sotilmagan mahsulotlar
+        if (f !== "sold") {
+          Object.keys(kirim.byId || {}).forEach((pid) => {
+            if (seen.has(pid)) return;
+            const k = Number(kirim.byId[pid] || 0);
+            if (k <= 0) return;
+            const name = kirim.names[pid] || pid;
+            seen.add(pid);
+            if (name) seen.add("n:" + name.toLowerCase());
+            body.push([dayIso, name, 0, 0, 0, 0, 0, 0, k, "-", "-"]);
+          });
+        }
       });
+
+      if (!body.length) {
+        alert("Tanlangan kunlarda Excel uchun qator topilmadi.");
+        return;
+      }
+
       const ws = XLSX.utils.aoa_to_sheet([headers, ...body]);
       ws["!cols"] = [
-        { wch: 24 },
+        { wch: 12 },
         { wch: 36 },
         { wch: 14 },
         { wch: 14 },
@@ -2073,7 +2172,7 @@
       ];
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, "Sotuv analitikasi");
-      XLSX.writeFile(wb, `sotuv_analitikasi_${topsFrom}_${topsTo}.xlsx`);
+      XLSX.writeFile(wb, `sotuv_analitikasi_${topsFrom}_${topsTo}_kunlik.xlsx`);
     } catch (err) {
       alert("Excel yuklanmadi: " + (err?.message || err));
     } finally {
@@ -2084,26 +2183,6 @@
           '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M12 3v10.2l3.2-3.2 1.4 1.4L12 17l-4.6-4.6 1.4-1.4L11 13.2V3h1zM5 19h14v2H5v-2z"/></svg> Excel yuklash';
       }
     }
-  };
-
-  const _prepareClientTopRows = (raw) => {
-    const ch = topsChannelParam();
-    const projected =
-      ch === "all" ? (raw || []).slice() : (raw || []).map((r) => projectRowChannel(r, ch));
-    let list =
-      ch === "all"
-        ? projected
-        : projected.filter(
-            (r) => r.sold_in_period || r.status === "never" || r.status === "idle"
-          );
-    const f = topsFilterParam();
-    if (f === "sold") list = list.filter((r) => r.sold_in_period);
-    else if (f === "unsold") list = list.filter((r) => !r.sold_in_period);
-    else if (f === "never") list = list.filter((r) => r.status === "never");
-    list = sortTopRows(list, topsSortParam());
-    const lim = topsLimitN();
-    if (lim > 0) list = list.slice(0, lim);
-    return list;
   };
 
   const sortTopRows = (rows, mode) => {
