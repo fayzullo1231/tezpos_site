@@ -2039,29 +2039,89 @@
     const byId = {};
     const byName = {};
     const names = {};
-    if (!data.stockInUrl) return { byId, byName, names };
-    try {
-      const res = await fetch(
-        `${data.stockInUrl}?date=${encodeURIComponent(dayIso)}&fast=1`,
-        { credentials: "same-origin", headers: { Accept: "application/json" } }
-      );
-      if (!res.ok) return { byId, byName, names };
-      const j = await res.json();
-      (j.products || []).forEach((p) => {
-        if (!p || typeof p !== "object") return;
-        const pid = String(p.id || p.product_id || "").trim();
-        const name = String(p.name || "").trim();
-        const qty = Number(p.qty || 0);
+    const supplierById = {};
+    const supplierByName = {};
+    const empty = { byId, byName, names, supplierById, supplierByName };
+    const absorbProduct = (p) => {
+      if (!p || typeof p !== "object") return;
+      const pid = String(p.id || p.product_id || "").trim();
+      const name = String(p.name || "").trim();
+      const qty = Number(p.qty || 0);
+      if (qty > 0) {
         if (pid) {
           byId[pid] = (byId[pid] || 0) + qty;
           if (name) names[pid] = name;
         }
         if (name) byName[name.toLowerCase()] = (byName[name.toLowerCase()] || 0) + qty;
+      } else if (qty < 0) {
+        const aq = Math.abs(qty);
+        if (pid) {
+          supplierById[pid] = (supplierById[pid] || 0) + aq;
+          if (name) names[pid] = name;
+        }
+        if (name)
+          supplierByName[name.toLowerCase()] =
+            (supplierByName[name.toLowerCase()] || 0) + aq;
+      }
+    };
+    try {
+      // Period API — by_id + detail yuklash (fast=1 bo‘sh qoldirmasin)
+      if (data.stockInPeriodUrl) {
+        const res = await fetch(
+          `${data.stockInPeriodUrl}?from=${encodeURIComponent(dayIso)}&to=${encodeURIComponent(dayIso)}`,
+          { credentials: "same-origin", headers: { Accept: "application/json" } }
+        );
+        if (res.ok) {
+          const j = await res.json();
+          Object.entries(j.by_id || {}).forEach(([pid, qty]) => {
+            const q = Number(qty || 0);
+            if (q > 0) byId[pid] = (byId[pid] || 0) + q;
+          });
+          Object.entries(j.by_name || {}).forEach(([nm, qty]) => {
+            const q = Number(qty || 0);
+            if (q > 0) byName[String(nm).toLowerCase()] =
+              (byName[String(nm).toLowerCase()] || 0) + q;
+          });
+          Object.entries(j.names || {}).forEach(([pid, nm]) => {
+            if (pid && nm) names[pid] = String(nm);
+          });
+          Object.entries(j.supplier_return_by_id || {}).forEach(([pid, qty]) => {
+            const q = Number(qty || 0);
+            if (q > 0) supplierById[pid] = (supplierById[pid] || 0) + q;
+          });
+          Object.entries(j.supplier_return_by_name || {}).forEach(([nm, qty]) => {
+            const q = Number(qty || 0);
+            if (q > 0)
+              supplierByName[String(nm).toLowerCase()] =
+                (supplierByName[String(nm).toLowerCase()] || 0) + q;
+          });
+          if (Object.keys(byId).length || Object.keys(supplierById).length) {
+            return { byId, byName, names, supplierById, supplierByName };
+          }
+        }
+      }
+      // Fallback: to‘liq stock-in (fast yo‘q — items yuklanadi)
+      if (!data.stockInUrl) return empty;
+      const res2 = await fetch(
+        `${data.stockInUrl}?date=${encodeURIComponent(dayIso)}`,
+        { credentials: "same-origin", headers: { Accept: "application/json" } }
+      );
+      if (!res2.ok) return empty;
+      const j2 = await res2.json();
+      (j2.products || []).forEach(absorbProduct);
+      (j2.receipts || []).forEach((rec) => {
+        (rec.items || []).forEach((it) => {
+          absorbProduct({
+            id: it.id,
+            name: it.name,
+            qty: it.qty,
+          });
+        });
       });
     } catch (_e) {
       /* kunlik kirim yo‘q */
     }
-    return { byId, byName, names };
+    return { byId, byName, names, supplierById, supplierByName };
   };
 
   const mapPool = async (items, limit, fn) => {
@@ -2102,7 +2162,13 @@
       // Parallel 1 — serverni 504 ga bosmaslik (oy oralig‘i)
       const dayPacks = await mapPool(days, 1, async (dayIso) => {
         let products = [];
-        let kirim = { byId: {}, byName: {}, names: {} };
+        let kirim = {
+          byId: {},
+          byName: {},
+          names: {},
+          supplierById: {},
+          supplierByName: {},
+        };
         try {
           products = await fetchDayTopProducts(dayIso);
         } catch (_e) {
@@ -2111,7 +2177,13 @@
         try {
           kirim = await fetchDayKirimMaps(dayIso);
         } catch (_e) {
-          kirim = { byId: {}, byName: {}, names: {} };
+          kirim = {
+            byId: {},
+            byName: {},
+            names: {},
+            supplierById: {},
+            supplierByName: {},
+          };
         }
         done += 1;
         if (topsExportBtn) {
@@ -2123,6 +2195,7 @@
       const headers = [
         "Sana",
         "Mahsulot",
+        "Tannarxi",
         "Sotuv narxi",
         "Optom narxi",
         "Sotuvda sotilgan",
@@ -2136,6 +2209,12 @@
       const body = [];
       const ch = topsChannelParam();
       const f = topsFilterParam();
+      const hasActivity = (r) =>
+        Number(r.qty_selling || 0) > 0 ||
+        Number(r.qty_wholesale || 0) > 0 ||
+        Number(r.qty || 0) > 0 ||
+        Number(r.qty_return || r.return_qty || 0) > 0 ||
+        r.sold_in_period;
 
       dayPacks.forEach(({ dayIso, products, kirim }) => {
         const seen = new Set();
@@ -2143,9 +2222,9 @@
         if (ch !== "all") {
           list = list
             .map((r) => projectRowChannel(r, ch))
-            .filter((r) => r.sold_in_period || Number(r.qty || 0) > 0);
+            .filter((r) => hasActivity(r));
         }
-        if (f === "sold") list = list.filter((r) => r.sold_in_period || Number(r.qty || 0) > 0);
+        if (f === "sold") list = list.filter((r) => hasActivity(r));
         else if (f === "unsold") list = list.filter((r) => !r.sold_in_period);
         else if (f === "never") list = list.filter((r) => r.status === "never");
         list = sortTopRows(list, topsSortParam());
@@ -2157,14 +2236,34 @@
           if (pid && kirim.byId[pid] != null) k = Number(kirim.byId[pid] || 0);
           else if (name && kirim.byName[name.toLowerCase()] != null)
             k = Number(kirim.byName[name.toLowerCase()] || 0);
+          let sup = Number(r.qty_supplier_return || 0);
+          if (pid && kirim.supplierById && kirim.supplierById[pid] != null)
+            sup = Number(kirim.supplierById[pid] || 0);
+          else if (
+            name &&
+            kirim.supplierByName &&
+            kirim.supplierByName[name.toLowerCase()] != null
+          )
+            sup = Number(kirim.supplierByName[name.toLowerCase()] || 0);
           const qs = Number(r.qty_selling || 0);
           const qw = Number(r.qty_wholesale || 0);
-          if (qs <= 0 && qw <= 0 && k <= 0 && f !== "unsold" && f !== "never") return;
+          const qret = Number(r.qty_return || r.return_qty || 0);
+          if (
+            qs <= 0 &&
+            qw <= 0 &&
+            k <= 0 &&
+            qret <= 0 &&
+            sup <= 0 &&
+            f !== "unsold" &&
+            f !== "never"
+          )
+            return;
           if (pid) seen.add(pid);
           if (name) seen.add("n:" + name.toLowerCase());
           body.push([
             dayIso,
             name,
+            Math.round(Number(r.cost || 0) * 100) / 100,
             Math.round(Number(r.selling || r.selling_price || 0) * 100) / 100,
             Math.round(Number(r.wholesale || r.wholesale_price || 0) * 100) / 100,
             qs,
@@ -2172,12 +2271,12 @@
             Math.round(Number(r.profit_selling || 0)),
             Math.round(Number(r.profit_wholesale || 0)),
             k,
-            topsExportDashRet(r.qty_return || r.return_qty),
-            topsExportDashRet(r.qty_supplier_return),
+            topsExportDashRet(qret),
+            topsExportDashRet(sup),
           ]);
         });
 
-        // Faqat kirim bo‘lgan, o‘sha kuni sotilmagan mahsulotlar
+        // Faqat kirim / ta'minotchi qaytarishi bo‘lgan, o‘sha kuni sotilmaganlar
         if (f !== "sold") {
           Object.keys(kirim.byId || {}).forEach((pid) => {
             if (seen.has(pid)) return;
@@ -2186,7 +2285,21 @@
             const name = kirim.names[pid] || pid;
             seen.add(pid);
             if (name) seen.add("n:" + name.toLowerCase());
-            body.push([dayIso, name, 0, 0, 0, 0, 0, 0, k, "-", "-"]);
+            const sup = Number((kirim.supplierById || {})[pid] || 0);
+            body.push([
+              dayIso,
+              name,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              k,
+              "-",
+              topsExportDashRet(sup),
+            ]);
           });
         }
       });
@@ -2200,6 +2313,7 @@
       ws["!cols"] = [
         { wch: 12 },
         { wch: 36 },
+        { wch: 12 },
         { wch: 14 },
         { wch: 14 },
         { wch: 16 },

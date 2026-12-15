@@ -841,6 +841,113 @@ class CostedProfitTests(SimpleTestCase):
         self.assertAlmostEqual(rows[0]["qty_selling"], 0)
         self.assertEqual(summary["checks_wholesale"], 1)
 
+    def test_near_selling_price_not_forced_wholesale(self):
+        """Sotuv–optom yaqin (4200/4000): 4150 sotuv qoladi, 4000 optom."""
+        from datetime import date
+
+        from accounts.views import _map_product, _product_sales_stats
+
+        p = _map_product(
+            {
+                "id": "p1",
+                "name": "FKUSNYASHA",
+                "price": 4200,
+                "cost_price": 3000,
+                "wholesale_price": 4000,
+                "list_prices": {"optom-uuid": 4000},
+            }
+        )
+        sales = {
+            "s1": {
+                "id": "s1",
+                "completed_at": "2026-09-01T12:00:00+05:00",
+                "price_list_id": "",
+                "items": [
+                    {
+                        "product_id": "p1",
+                        "quantity": 10,
+                        "unit_price": 4150,
+                        "total": 41500,
+                    },
+                    {
+                        "product_id": "p1",
+                        "quantity": 20,
+                        "unit_price": 4000,
+                        "total": 80000,
+                    },
+                ],
+            }
+        }
+        rows, _summary = _product_sales_stats(
+            sales,
+            {"p1": p},
+            {},
+            [{"id": "optom-uuid", "name": "optom", "is_selling": False, "is_active": True}],
+            period_start=date(2026, 9, 1),
+            period_end=date(2026, 9, 1),
+            prefer_txn_total=True,
+        )
+        row = next(r for r in rows if r.get("sold_in_period"))
+        self.assertAlmostEqual(row["qty_selling"], 10)
+        self.assertAlmostEqual(row["qty_wholesale"], 20)
+
+    def test_customer_return_qty_tracked(self):
+        """Mijoz qaytarish cheki qty_return ga tushadi, sotuvga emas."""
+        from datetime import date
+
+        from accounts.views import _map_product, _product_sales_stats
+
+        p = _map_product(
+            {
+                "id": "p1",
+                "name": "FKUSNYASHA",
+                "price": 4200,
+                "cost_price": 3000,
+                "wholesale_price": 4000,
+            }
+        )
+        sales = {
+            "s1": {
+                "id": "s1",
+                "completed_at": "2026-09-01T10:00:00+05:00",
+                "price_list_id": "selling",
+                "items": [
+                    {
+                        "product_id": "p1",
+                        "quantity": 5,
+                        "unit_price": 4200,
+                        "total": 21000,
+                    }
+                ],
+            },
+            "r1": {
+                "id": "r1",
+                "completed_at": "2026-09-01T15:00:00+05:00",
+                "is_return": True,
+                "price_list_id": "selling",
+                "items": [
+                    {
+                        "product_id": "p1",
+                        "quantity": 2,
+                        "unit_price": 4200,
+                        "total": 8400,
+                    }
+                ],
+            },
+        }
+        rows, _summary = _product_sales_stats(
+            sales,
+            {"p1": p},
+            {},
+            [],
+            period_start=date(2026, 9, 1),
+            period_end=date(2026, 9, 1),
+            prefer_txn_total=True,
+        )
+        row = next(r for r in rows if float(r.get("qty_selling") or 0) > 0 or float(r.get("qty_return") or 0) > 0)
+        self.assertAlmostEqual(row["qty_selling"], 5)
+        self.assertAlmostEqual(row["qty_return"], 2)
+
     def test_small_retail_discount_stays_selling(self):
         """Sotuvga yaqin kichik chegirma — sotuv qoladi."""
         from datetime import date
