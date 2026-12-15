@@ -1963,7 +1963,7 @@
 {% if section == 'overview' or section == 'reports' or section == 'tops' %}
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 {% endif %}
-{% if section == 'products' or section == 'inventory' or section == 'labels' or section == 'stock_value' %}
+{% if section == 'products' or section == 'inventory' or section == 'labels' or section == 'stock_value' or section == 'tops' %}
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 {% endif %}
 <script>
@@ -1988,6 +1988,7 @@
     topStatsUrl: "{% url 'accounts:cabinet_top_stats' %}",
     topExportUrl: "{% url 'accounts:cabinet_top_export' %}",
     stockInUrl: "{% url 'accounts:cabinet_stock_in' %}",
+    stockInPeriodUrl: "{% url 'accounts:cabinet_stock_in_period' %}",
     productsImportUrl: "{% url 'accounts:cabinet_products_import' %}",
     productsExportUrl: "{% url 'accounts:cabinet_products_export' %}",
     shareItems: {{ share_items_json|safe }},
@@ -2091,5 +2092,5 @@
 <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
 <script src="https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js" defer></script>
 {% endif %}
-<script src="/static/cabinet.js?v=20261215-sv-negqty" defer></script>
+<script src="/static/cabinet.js?v=20261215-tops-xlsx" defer></script>
 {% endblock %}

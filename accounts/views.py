@@ -6887,10 +6887,141 @@ def _build_top_products_pack(
     return pack
 
 
+def _peek_cached_top_pack(
+    memo_prefix: str,
+    start: date,
+    end: date,
+    *,
+    channel: str = "all",
+) -> dict | None:
+    """UI allaqachon yuklagan tops pack keshidan olish (Excel 502 oldini olish)."""
+    channel = (channel or "all").strip().lower()
+    if channel == "selling":
+        channel = "retail"
+    for limit in (_TOP_LIMIT_ALL, 100, 50, 20):
+        for mode in ("u", "x", "f"):
+            key = f"{memo_prefix}|topspack21|{start}|{end}|{limit}|{mode}|{channel}"
+            hit = _TEZPOS_MEMO.get(key)
+            if not hit:
+                continue
+            pack = hit[1] if isinstance(hit, (list, tuple)) and len(hit) > 1 else hit
+            if isinstance(pack, dict) and (pack.get("topProducts") or pack.get("ok") is not False):
+                if pack.get("topProducts") is not None:
+                    return pack
+            # ham channel=all
+            if channel != "all":
+                key2 = f"{memo_prefix}|topspack21|{start}|{end}|{limit}|{mode}|all"
+                hit2 = _TEZPOS_MEMO.get(key2)
+                if hit2:
+                    pack2 = hit2[1] if isinstance(hit2, (list, tuple)) and len(hit2) > 1 else hit2
+                    if isinstance(pack2, dict) and pack2.get("topProducts") is not None:
+                        return pack2
+    return None
+
+
+def _stock_in_qty_maps(
+    token: str,
+    server: str,
+    start: date,
+    end: date,
+    *,
+    timeout: float = 28,
+    max_pages: int = 60,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Davr bo‘yicha kirim: product_id → qty, name.casefold → qty."""
+    by_id: dict[str, float] = {}
+    by_name: dict[str, float] = {}
+    try:
+        raw = (
+            tezpos_api.get_stock_receipts(
+                token,
+                server,
+                date_from=start.isoformat(),
+                date_to=end.isoformat(),
+                timeout=timeout,
+                max_pages=max_pages,
+            )
+            or []
+        )
+    except (tezpos_api.TezPosApiError, TimeoutError, OSError):
+        return by_id, by_name
+
+    for r in raw:
+        if not isinstance(r, dict):
+            continue
+        d = _receipt_day(r)
+        if d is not None and (d < start or d > end):
+            continue
+        for it in _receipt_items(r):
+            qty = float(_dec(it.get("quantity") or it.get("qty") or it.get("count")))
+            if qty == 0:
+                continue
+            pid = ""
+            name = ""
+            nested = it.get("product")
+            if isinstance(nested, dict):
+                pid = str(nested.get("id") or "").strip()
+                name = (nested.get("name") or "").strip()
+            if not pid:
+                pid = str(it.get("product_id") or it.get("product") or "").strip()
+            if not name:
+                name = (it.get("product_name") or it.get("name") or "").strip()
+            if pid and not str(pid).startswith("name:"):
+                by_id[pid] = by_id.get(pid, 0.0) + qty
+            if name:
+                key = name.casefold()
+                by_name[key] = by_name.get(key, 0.0) + qty
+    return by_id, by_name
+
+
+def _tops_date_label(start: date, end: date) -> str:
+    if start == end:
+        return start.isoformat()
+    return f"{start.isoformat()} — {end.isoformat()}"
+
+
+def _tops_excel_dash(val) -> str | float:
+    """Qaytarish bo‘lmasa '-'."""
+    try:
+        n = float(val or 0)
+    except (TypeError, ValueError):
+        return "-"
+    if n == 0:
+        return "-"
+    return n
+
+
+@login_required
+@require_GET
+def cabinet_stock_in_period(request):
+    """Sotuv analitikasi Excel: tanlangan oralig‘dagi kirim qty (AJAX)."""
+    if not session_has_tezpos(request):
+        return JsonResponse({"error": "auth"}, status=401)
+    token = request.session[SESSION_TOKEN]
+    server = request.session[SESSION_SERVER]
+    today = timezone.localdate()
+    start = _parse_iso_date(request.GET.get("from")) or today
+    end = _parse_iso_date(request.GET.get("to")) or start
+    if end < start:
+        start, end = end, start
+    if (end - start).days > 92:
+        start = end - timedelta(days=92)
+    by_id, by_name = _stock_in_qty_maps(token, server, start, end)
+    return JsonResponse(
+        {
+            "ok": True,
+            "from": start.isoformat(),
+            "to": end.isoformat(),
+            "by_id": by_id,
+            "by_name": by_name,
+        }
+    )
+
+
 @login_required
 @require_GET
 def cabinet_top_export(request):
-    """Top reyting — tanlangan sana oralig‘i Excel (UI filter/sort/limit bilan)."""
+    """Top reyting — tanlangan sana oralig‘i Excel (yangi ustunlar; kesh/fast bilan 502 yo‘q)."""
     if not session_has_tezpos(request):
         return redirect("login")
 
@@ -6925,23 +7056,47 @@ def cabinet_top_export(request):
         or sort_mode == "idle_desc"
     )
 
-    pack = _build_top_products_pack(
-        token,
-        server,
-        start=start,
-        end=end,
-        limit=_TOP_LIMIT_ALL,
-        channel="all",
-        include_unsold=include_unsold,
-        fast=False,
-    )
+    memo_prefix = f"{server}|{(token or '')[-12:]}"
+    pack = _peek_cached_top_pack(memo_prefix, start, end, channel="all")
+    if not pack:
+        pack = _build_top_products_pack(
+            token,
+            server,
+            start=start,
+            end=end,
+            limit=_TOP_LIMIT_ALL,
+            channel="all",
+            include_unsold=include_unsold,
+            fast=True,
+        )
     if pack.get("error") == "auth":
         clear_tezpos_session(request)
         return redirect("login")
-    if pack.get("error"):
-        return HttpResponse(
-            pack["error"], status=502, content_type="text/plain; charset=utf-8"
+    if pack.get("error") or not (pack.get("topProducts") or []):
+        # To‘liq qayta urinish (sekinroq) — baribir 502 o‘rniga natija
+        pack2 = _build_top_products_pack(
+            token,
+            server,
+            start=start,
+            end=end,
+            limit=_TOP_LIMIT_ALL,
+            channel="all",
+            include_unsold=include_unsold,
+            fast=False,
         )
+        if pack2.get("error") == "auth":
+            clear_tezpos_session(request)
+            return redirect("login")
+        if not pack2.get("error") and (pack2.get("topProducts") or []):
+            pack = pack2
+        elif pack.get("error") and not (pack.get("topProducts") or []):
+            return HttpResponse(
+                "Excel uchun ma’lumot yuklanmadi. Avval 'Sotuv analitikasi' sahifasida "
+                "ma’lumot to‘liq chiqsin, so‘ng qayta yuklang.\n"
+                f"Xato: {pack.get('error')}",
+                status=503,
+                content_type="text/plain; charset=utf-8",
+            )
 
     rows = _prepare_top_rows_for_view(
         pack.get("topProducts") or [],
@@ -6950,84 +7105,69 @@ def cabinet_top_export(request):
         sort=sort_mode,
         limit=limit,
     )
+    kirim_id, kirim_name = _stock_in_qty_maps(
+        token, server, start, end, timeout=22, max_pages=40
+    )
+    date_label = _tops_date_label(start, end)
+
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font
-    from openpyxl.utils import get_column_letter
 
     wb = Workbook()
     ws = wb.active
     ws.title = "Sotuv analitikasi"
-    ws.append(
-        [
-            "#",
-            "Mahsulot",
-            "Barkod",
-            "Holat",
-            "Sotildi",
-            "Sotuvda (dona)",
-            "Optomda (dona)",
-            "Sotib olish",
-            "Sotuv narxi",
-            "Optom narxi",
-            "Tushum",
-            "Tushum (sotuv)",
-            "Tushum (optom)",
-            "Foyda (sotuv)",
-            "Foyda (optom)",
-            "Jami tannarx",
-            "Jami foyda",
-            "Ulush %",
-            "Oxirgi sotuv",
-            "Kun sotilmagan",
-            "Sana dan",
-            "Sana gacha",
-            "Cheklar",
-        ]
-    )
+    headers = [
+        "Sana",
+        "Mahsulot",
+        "Sotuv narxi",
+        "Optom narxi",
+        "Sotuvda sotilgan",
+        "Optomda sotilgan",
+        "Foyda (sotuv)",
+        "Foyda (optom)",
+        "Kirim",
+        "Mijoz qaytarishi",
+        "Ta'minotchiga qaytarish",
+    ]
+    ws.append(headers)
     for cell in ws[1]:
         cell.font = Font(bold=True)
-    status_labels = {"sold": "Sotilgan", "idle": "Sotilmagan", "never": "Hech qachon"}
-    for i, row in enumerate(rows, start=1):
-        st = status_labels.get(str(row.get("status") or ""), "—")
+
+    for row in rows:
+        pid = str(row.get("id") or row.get("product_id") or "").strip()
+        name = (row.get("name") or "").strip()
+        kirim = 0.0
+        if pid and pid in kirim_id:
+            kirim = kirim_id[pid]
+        elif name and name.casefold() in kirim_name:
+            kirim = kirim_name[name.casefold()]
+        # Hozircha qaytarish API yo‘q — bo‘lmasa "-"
+        cust_ret = _tops_excel_dash(row.get("qty_return") or row.get("return_qty"))
+        sup_ret = _tops_excel_dash(row.get("qty_supplier_return"))
         ws.append(
             [
-                i,
-                row.get("name") or "",
-                row.get("barcode") or row.get("sku") or "",
-                st,
-                float(row.get("qty") or 0),
-                float(row.get("qty_selling") or 0),
-                float(row.get("qty_wholesale") or 0),
-                float(row.get("cost") or 0),
+                date_label,
+                name,
                 float(row.get("selling") or row.get("selling_price") or 0),
                 float(row.get("wholesale") or row.get("wholesale_price") or 0),
-                float(row.get("revenue") or 0),
-                float(row.get("revenue_selling") or 0),
-                float(row.get("revenue_wholesale") or 0),
+                float(row.get("qty_selling") or 0),
+                float(row.get("qty_wholesale") or 0),
                 float(row.get("profit_selling") or 0),
                 float(row.get("profit_wholesale") or 0),
-                float(row.get("cost_total") or 0),
-                float(row.get("profit") or 0),
-                float(row.get("share") or row.get("margin_percent") or row.get("margin") or 0),
-                row.get("last_sale") or "",
-                row.get("days_unsold") if row.get("days_unsold") is not None else "",
-                start.isoformat(),
-                end.isoformat(),
-                int(pack.get("checks") or 0),
+                float(kirim),
+                cust_ret,
+                sup_ret,
             ]
         )
-    ws.column_dimensions["A"].width = 6
+
+    ws.column_dimensions["A"].width = 24
     ws.column_dimensions["B"].width = 36
-    ws.column_dimensions["C"].width = 14
-    for col in ("D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "P"):
-        ws.column_dimensions[col].width = 14
+    for col in ("C", "D", "E", "F", "G", "H", "I", "J", "K"):
+        ws.column_dimensions[col].width = 16
         for cell in ws[col][1:]:
-            cell.number_format = "#,##0.##"
-            cell.alignment = Alignment(horizontal="right")
-    ws.column_dimensions["O"].width = 12
-    ws.column_dimensions["Q"].width = 12
-    ws.column_dimensions["R"].width = 12
-    ws.column_dimensions["S"].width = 10
+            if isinstance(cell.value, (int, float)):
+                cell.number_format = "#,##0.##"
+                cell.alignment = Alignment(horizontal="right")
 
     bio = BytesIO()
     wb.save(bio)

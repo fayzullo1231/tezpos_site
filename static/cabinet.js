@@ -1967,6 +1967,146 @@
     topsExportBtn.href = `${data.topExportUrl}?${qs}`;
   };
 
+  const topsDateLabel = () =>
+    topsFrom === topsTo ? topsFrom : `${topsFrom} — ${topsTo}`;
+
+  const dashRet = (n) => {
+    const v = Number(n || 0);
+    return v === 0 || !Number.isFinite(v) ? "-" : v;
+  };
+
+  const fetchKirimMaps = async () => {
+    const byId = {};
+    const byName = {};
+    const url = data.stockInPeriodUrl || "";
+    if (!url) return { byId, byName };
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 45000);
+      const res = await fetch(
+        `${url}?from=${encodeURIComponent(topsFrom)}&to=${encodeURIComponent(topsTo)}`,
+        { credentials: "same-origin", headers: { Accept: "application/json" }, signal: ctrl.signal }
+      );
+      clearTimeout(t);
+      if (!res.ok) return { byId, byName };
+      const j = await res.json();
+      Object.assign(byId, j.by_id || {});
+      Object.assign(byName, j.by_name || {});
+    } catch (_e) {
+      /* kirim bo‘sh qoladi */
+    }
+    return { byId, byName };
+  };
+
+  const downloadTopsExcel = async (e) => {
+    if (e) e.preventDefault();
+    if (typeof XLSX === "undefined") {
+      // Kutubxona yo‘q — server export (kesh/fast)
+      if (topsExportBtn?.href) window.location.href = topsExportBtn.href;
+      return;
+    }
+    const raw = topsRawProducts.length
+      ? topsRawProducts
+      : Array.isArray(data.topProducts)
+        ? data.topProducts
+        : [];
+    const rows = _prepareClientTopRows(raw);
+    if (!rows.length) {
+      alert("Avval ma’lumot yuklansin (To‘liq cheklar tugaguncha kuting), so‘ng Excel yuklang.");
+      return;
+    }
+    const prev = topsExportBtn ? topsExportBtn.textContent : "";
+    if (topsExportBtn) {
+      topsExportBtn.classList.add("is-busy");
+      topsExportBtn.setAttribute("aria-disabled", "true");
+      topsExportBtn.textContent = "Yuklanmoqda…";
+    }
+    try {
+      const { byId, byName } = await fetchKirimMaps();
+      const dateLabel = topsDateLabel();
+      const headers = [
+        "Sana",
+        "Mahsulot",
+        "Sotuv narxi",
+        "Optom narxi",
+        "Sotuvda sotilgan",
+        "Optomda sotilgan",
+        "Foyda (sotuv)",
+        "Foyda (optom)",
+        "Kirim",
+        "Mijoz qaytarishi",
+        "Ta'minotchiga qaytarish",
+      ];
+      const body = rows.map((r) => {
+        const pid = String(r.id || r.product_id || "").trim();
+        const name = String(r.name || "").trim();
+        let kirim = 0;
+        if (pid && byId[pid] != null) kirim = Number(byId[pid] || 0);
+        else if (name && byName[name.toLowerCase()] != null)
+          kirim = Number(byName[name.toLowerCase()] || 0);
+        return [
+          dateLabel,
+          name,
+          Math.round(Number(r.selling || r.selling_price || 0) * 100) / 100,
+          Math.round(Number(r.wholesale || r.wholesale_price || 0) * 100) / 100,
+          Number(r.qty_selling || 0),
+          Number(r.qty_wholesale || 0),
+          Math.round(Number(r.profit_selling || 0)),
+          Math.round(Number(r.profit_wholesale || 0)),
+          kirim,
+          dashRet(r.qty_return || r.return_qty),
+          dashRet(r.qty_supplier_return),
+        ];
+      });
+      const ws = XLSX.utils.aoa_to_sheet([headers, ...body]);
+      ws["!cols"] = [
+        { wch: 24 },
+        { wch: 36 },
+        { wch: 14 },
+        { wch: 14 },
+        { wch: 16 },
+        { wch: 16 },
+        { wch: 14 },
+        { wch: 14 },
+        { wch: 12 },
+        { wch: 16 },
+        { wch: 20 },
+      ];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Sotuv analitikasi");
+      XLSX.writeFile(wb, `sotuv_analitikasi_${topsFrom}_${topsTo}.xlsx`);
+    } catch (err) {
+      alert("Excel yuklanmadi: " + (err?.message || err));
+    } finally {
+      if (topsExportBtn) {
+        topsExportBtn.classList.remove("is-busy");
+        topsExportBtn.removeAttribute("aria-disabled");
+        topsExportBtn.innerHTML =
+          '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M12 3v10.2l3.2-3.2 1.4 1.4L12 17l-4.6-4.6 1.4-1.4L11 13.2V3h1zM5 19h14v2H5v-2z"/></svg> Excel yuklash';
+      }
+    }
+  };
+
+  const _prepareClientTopRows = (raw) => {
+    const ch = topsChannelParam();
+    const projected =
+      ch === "all" ? (raw || []).slice() : (raw || []).map((r) => projectRowChannel(r, ch));
+    let list =
+      ch === "all"
+        ? projected
+        : projected.filter(
+            (r) => r.sold_in_period || r.status === "never" || r.status === "idle"
+          );
+    const f = topsFilterParam();
+    if (f === "sold") list = list.filter((r) => r.sold_in_period);
+    else if (f === "unsold") list = list.filter((r) => !r.sold_in_period);
+    else if (f === "never") list = list.filter((r) => r.status === "never");
+    list = sortTopRows(list, topsSortParam());
+    const lim = topsLimitN();
+    if (lim > 0) list = list.slice(0, lim);
+    return list;
+  };
+
   const sortTopRows = (rows, mode) => {
     const list = (rows || []).slice();
     const key = mode || "qty_desc";
@@ -2639,6 +2779,7 @@
         if (topsCalendar && !topsCalendar.hidden) positionTopsCalendar();
       });
     }
+    topsExportBtn?.addEventListener("click", downloadTopsExcel);
     productsSelect?.addEventListener("change", () => {
       syncTopsExport();
       if (topsLimitParam() === "all" || topsWantsUnsold()) {
