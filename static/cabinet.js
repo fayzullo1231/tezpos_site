@@ -6959,15 +6959,17 @@
     });
     products.forEach((p) => {
       const qty = productQty(p);
+      // Minus qoldiq — omborda yo‘q; qiymatga kirmaydi (qty×narx minus chiqmasin)
+      const qtyVal = qty > 0 ? qty : 0;
       const cost = productCost(p);
       const sell = productSell(p);
       whCount += 1;
       whQty += qty;
-      whCost += qty * cost;
-      whSell += qty * sell;
+      whCost += qtyVal * cost;
+      whSell += qtyVal * sell;
       extraLists.forEach((pl) => {
         const id = String(pl.id);
-        whLists[id] += qty * listPrice(p, id);
+        whLists[id] += qtyVal * listPrice(p, id);
       });
     });
 
@@ -6997,13 +6999,14 @@
       }
       const cost = productCost(p);
       const sell = productSell(p);
-      const costVal = qty * cost;
-      const sellVal = qty * sell;
+      const qtyVal = qty > 0 ? qty : 0;
+      const costVal = qtyVal * cost;
+      const sellVal = qtyVal * sell;
       const listVals = {};
       extraLists.forEach((pl) => {
         const id = String(pl.id);
         const unitPrice = listPrice(p, id);
-        const val = qty * unitPrice;
+        const val = qtyVal * unitPrice;
         listVals[id] = { unit: unitPrice, val };
         sumLists[id] += val;
       });
