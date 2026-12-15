@@ -21,6 +21,14 @@ python manage.py collectstatic --noinput
 systemctl restart tezpos-site
 systemctl --no-pager is-active tezpos-site
 
+# Nginx: cabinet AJAX timeout (Excel kunlik 504)
+if [[ -f deploy/nginx-tez-pos.uz.conf ]] && [[ -d /etc/nginx/sites-available ]]; then
+  cp -f deploy/nginx-tez-pos.uz.conf /etc/nginx/sites-available/tez-pos.uz
+  if nginx -t 2>/dev/null; then
+    systemctl reload nginx || true
+  fi
+fi
+
 # Yolg‘on «Telegram topilmadi» — qayta qidirish
 python manage.py reset_telegram_misses || true
 

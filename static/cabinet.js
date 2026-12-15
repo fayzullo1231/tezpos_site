@@ -1988,20 +1988,51 @@
 
   const fetchDayTopProducts = async (dayIso) => {
     if (!data.topStatsUrl) return [];
-    const qs = new URLSearchParams({
-      from: dayIso,
-      to: dayIso,
-      limit: "all",
-      channel: "all",
-    });
-    const res = await fetch(`${data.topStatsUrl}?${qs}`, {
-      credentials: "same-origin",
-      headers: { Accept: "application/json" },
-    });
-    if (!res.ok) throw new Error(`Sotuv ${dayIso}: HTTP ${res.status}`);
-    const j = await res.json();
-    if (j && j.error) throw new Error(String(j.error));
-    return Array.isArray(j.topProducts) ? j.topProducts : [];
+    const once = async (fast) => {
+      const qs = new URLSearchParams({
+        from: dayIso,
+        to: dayIso,
+        limit: "all",
+        channel: "all",
+        fast: fast ? "1" : "0",
+      });
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), fast ? 55000 : 85000);
+      try {
+        const res = await fetch(`${data.topStatsUrl}?${qs}`, {
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+          signal: ctrl.signal,
+        });
+        if (!res.ok) {
+          const err = new Error(`Sotuv ${dayIso}: HTTP ${res.status}`);
+          err.status = res.status;
+          throw err;
+        }
+        const j = await res.json();
+        if (j && j.error) throw new Error(String(j.error));
+        return Array.isArray(j.topProducts) ? j.topProducts : [];
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    try {
+      // Avval tezkor — nginx 504 oldini olish
+      return await once(true);
+    } catch (e1) {
+      const st = Number(e1?.status || 0);
+      if (st === 502 || st === 504 || e1?.name === "AbortError") {
+        try {
+          await new Promise((r) => setTimeout(r, 1200));
+          return await once(true);
+        } catch (_e2) {
+          console.warn("tops excel day skip", dayIso, e1);
+          return [];
+        }
+      }
+      console.warn("tops excel day skip", dayIso, e1);
+      return [];
+    }
   };
 
   const fetchDayKirimMaps = async (dayIso) => {
@@ -2068,11 +2099,20 @@
     }
     try {
       let done = 0;
-      const dayPacks = await mapPool(days, 3, async (dayIso) => {
-        const [products, kirim] = await Promise.all([
-          fetchDayTopProducts(dayIso),
-          fetchDayKirimMaps(dayIso),
-        ]);
+      // Parallel 1 — serverni 504 ga bosmaslik (oy oralig‘i)
+      const dayPacks = await mapPool(days, 1, async (dayIso) => {
+        let products = [];
+        let kirim = { byId: {}, byName: {}, names: {} };
+        try {
+          products = await fetchDayTopProducts(dayIso);
+        } catch (_e) {
+          products = [];
+        }
+        try {
+          kirim = await fetchDayKirimMaps(dayIso);
+        } catch (_e) {
+          kirim = { byId: {}, byName: {}, names: {} };
+        }
         done += 1;
         if (topsExportBtn) {
           topsExportBtn.textContent = `Yuklanmoqda… ${done}/${days.length}`;
