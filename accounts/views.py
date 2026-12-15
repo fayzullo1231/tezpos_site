@@ -2171,6 +2171,145 @@ def _price_within(unit: float, catalog: float, ratio: float = 0.01, floor: float
     return abs(unit - catalog) <= max(floor, abs(catalog) * ratio)
 
 
+def _infer_observed_sell_wholesale(
+    prices: list[float],
+) -> tuple[float | None, float | None]:
+    """
+    Buyurtmalar birlik narxlaridan sotuv/optom.
+    Kamida 2 aniq pog‘ona bo‘lsa: eng yuqori = sotuv, pastlari = optom.
+    Katalog eskirganda (4200/4000 vs haqiqiy 4000/3750) to‘g‘ri ajratadi.
+    """
+    vals = sorted({round(float(p), 2) for p in prices if p and float(p) > 0})
+    if len(vals) < 2:
+        return None, None
+    hi = vals[-1]
+    gap = max(50.0, abs(hi) * 0.015)
+    lower = [v for v in vals if v <= hi - gap]
+    if not lower:
+        return None, None
+    return hi, min(lower)
+
+
+def _product_with_price_override(
+    product: SimpleNamespace | None,
+    *,
+    selling: float,
+    wholesale: float,
+) -> SimpleNamespace:
+    """Katalog o‘rniga Buyurtmalardagi sotuv/optom narxlarini qo‘llaydi."""
+    data = dict(vars(product)) if product is not None else {}
+    sell = Decimal(str(selling))
+    wh = Decimal(str(wholesale))
+    data["selling_price"] = sell
+    data["wholesale_price"] = wh
+    lp = dict(data.get("list_prices") or {})
+    for lid, val in list(lp.items()):
+        try:
+            fv = float(val or 0)
+        except (TypeError, ValueError):
+            continue
+        if fv > 0 and fv < float(selling) - 0.5:
+            lp[lid] = wh
+    data["list_prices"] = lp
+    if product is None:
+        data.setdefault("id", "")
+        data.setdefault("name", "")
+        data.setdefault("cost_price", Decimal("0"))
+        data.setdefault("stock_qty", 0)
+        data.setdefault("barcode", "")
+        data.setdefault("sku", "")
+        data.setdefault("display_image", "")
+        data.setdefault("unit", "dona")
+    return SimpleNamespace(**data)
+
+
+def _apply_observed_txn_prices(
+    details_iter,
+    products_by_id: dict,
+    products_by_name: dict | None = None,
+) -> dict:
+    """
+    Davrdagi Buyurtmalar narxlariga qarab katalog sotuv/optomni yangilaydi.
+    Masalan katalog 4200/4000, cheklar 4000 va 3750 → sotuv=4000, optom=3750.
+    """
+    products_by_name = products_by_name or {}
+    observed: dict[str, list[float]] = defaultdict(list)
+    for detail in details_iter:
+        if not isinstance(detail, dict) or not _is_countable_sale(detail):
+            continue
+        for item in _sale_items(detail):
+            qty = _item_qty(item)
+            unit = _item_unit_price(item)
+            if unit <= 0 and qty > 0:
+                tot = _dec(item.get("total") or item.get("line_total"))
+                if tot > 0:
+                    unit = (tot / qty).quantize(Decimal("0.01"))
+            if unit <= 0:
+                continue
+            pid, name, _nested = _item_product_ref(item)
+            if not pid:
+                name = (name or "").strip()
+                if not name:
+                    continue
+                pid = f"name:{name.casefold()}"
+            observed[str(pid)].append(float(unit))
+
+    if not observed:
+        return products_by_id
+
+    out = dict(products_by_id)
+    for pid, prices in observed.items():
+        sell, wh = _infer_observed_sell_wholesale(prices)
+        if sell is None or wh is None:
+            continue
+        base = out.get(pid)
+        if base is None and not str(pid).startswith("name:"):
+            continue
+        if base is None:
+            nm = str(pid)[5:] if str(pid).startswith("name:") else ""
+            base = _find_product({}, products_by_name, product_name=nm) if nm else None
+        out[pid] = _product_with_price_override(base, selling=sell, wholesale=wh)
+    return out
+
+
+def _is_customer_return_sale(sale: dict) -> bool:
+    """Mijoz qaytarishi / refund cheki."""
+    if not isinstance(sale, dict):
+        return False
+    if sale.get("is_return") or sale.get("returned") or sale.get("is_refund"):
+        return True
+    st = str(sale.get("status") or sale.get("state") or "").strip().lower()
+    if st in {"returned", "refunded", "return", "partial_return", "partially_returned"}:
+        return True
+    if "return" in st or "refund" in st or "qaytar" in st:
+        return True
+    kind = str(
+        sale.get("type") or sale.get("sale_type") or sale.get("document_type") or ""
+    ).strip().lower()
+    if "return" in kind or "refund" in kind or "qaytar" in kind:
+        return True
+    return False
+
+
+def _is_supplier_return_receipt(raw: dict) -> bool:
+    """Ta'minotchiga qaytarish hujjati (kirim emas)."""
+    if not isinstance(raw, dict):
+        return False
+    if raw.get("is_return") or raw.get("is_supplier_return"):
+        return True
+    kind = str(
+        raw.get("type")
+        or raw.get("receipt_type")
+        or raw.get("document_type")
+        or raw.get("operation")
+        or ""
+    ).strip().lower()
+    if "return" in kind or "qaytar" in kind or "refund" in kind:
+        return True
+    name = str(raw.get("name") or raw.get("title") or "").strip().lower()
+    return "qaytar" in name or "return" in name
+
+
 def _is_api_selling_list(pl: dict) -> bool:
     """POS Es() bilan mos: sotuv/chakana; optom emas."""
     if pl.get("is_selling"):
@@ -2292,16 +2431,15 @@ def _match_price_list_id(
             return _as_list_id(oid)
         return SELLING_LIST_ID
 
-    # Chegirmali optom: faqat optomga yaqinroq yoki katalog optomidan past/teng.
-    # Eski 8% "near_optom" sotuv–optom farqi kichik bo‘lganda (4200/4000)
-    # deyarli barcha past narxlarni noto‘g‘ri optom qilib qo‘yardi.
+    # Chegirmali optom: birlik narx sotuvdan past va optomga yaqinroq / optom atrofida
     if selling > 0 and up + 0.5 < selling and optom_candidates:
         oid, ref = min(optom_candidates, key=lambda t: abs(up - t[1]))
         odist = abs(up - ref)
         sdist = abs(up - selling)
-        at_or_below_optom = up <= ref + max(1.0, abs(ref) * 0.015)
+        near_optom = up <= ref + max(50.0, abs(ref) * 0.08)
+        below_optom = up <= ref + 0.5  # optom yoki undan past chegirma
         closer_optom = odist + 0.01 < sdist
-        if at_or_below_optom or closer_optom:
+        if closer_optom or near_optom or below_optom:
             # Juda past "sotuv chegirmasi" emas — tannarxdan past bo‘lsa e'tiborsiz
             cost = float(getattr(product, "cost_price", 0) or 0)
             if cost > 0 and up + 0.5 < cost * 0.5:
@@ -2413,6 +2551,9 @@ def _aggregate_price_list_stats(
     price_lists: list[dict],
 ) -> list[dict]:
     """Har bir narxlar ro'yxati + sotuv narxi bo'yicha qty/chek/foyda/marja."""
+    products_by_id = _apply_observed_txn_prices(
+        sale_details, products_by_id, products_by_name
+    )
     buckets: dict[str, dict] = {
         SELLING_LIST_ID: {
             "id": SELLING_LIST_ID,
@@ -5581,27 +5722,6 @@ _SKIP_SALE_STATUSES = frozenset(
 )
 
 
-def _is_customer_return_sale(sale: dict) -> bool:
-    """Mijoz qaytarish cheki (savdo statistikasidan alohida)."""
-    if not isinstance(sale, dict):
-        return False
-    if sale.get("is_return") or sale.get("returned") or sale.get("is_refund"):
-        return True
-    st = str(sale.get("status") or sale.get("state") or "").strip().lower()
-    if st in ("returned", "refunded", "return", "refund"):
-        return True
-    kind = str(
-        sale.get("type")
-        or sale.get("sale_type")
-        or sale.get("document_type")
-        or sale.get("kind")
-        or ""
-    ).strip().lower()
-    if kind and any(x in kind for x in ("return", "refund", "qaytar")):
-        return True
-    return False
-
-
 def _is_countable_sale(sale: dict) -> bool:
     """Bekor/qaytarilgan cheklarni statistikadan chiqaradi."""
     if not isinstance(sale, dict):
@@ -5610,7 +5730,7 @@ def _is_countable_sale(sale: dict) -> bool:
         return False
     if sale.get("cancelled_at") or sale.get("voided_at") or sale.get("deleted_at"):
         return False
-    if _is_customer_return_sale(sale):
+    if sale.get("is_return") or sale.get("returned"):
         return False
     st = str(sale.get("status") or sale.get("state") or "").strip().lower()
     if st in _SKIP_SALE_STATUSES:
@@ -5746,6 +5866,7 @@ def _product_sales_stats(
     Davr bo‘yicha mahsulot statistikasi: sotuv/optom kunlik, foyda/marja.
     channel: all | wholesale | retail
     prefer_txn_total: chekdagi haqiqiy total (kun jami bilan mos).
+    Sotuv/optom — TezPOS Buyurtmalar birlik narxlaridan (katalog eskirsa ham).
     """
     price_lists = price_lists or []
     channel = (channel or "all").strip().lower()
@@ -5753,6 +5874,10 @@ def _product_sales_stats(
         channel = "all"
     if channel == "selling":
         channel = "retail"
+
+    products_by_id = _apply_observed_txn_prices(
+        details.values(), products_by_id, products_by_name
+    )
 
     selling_list_ids = {
         str(pl.get("id"))
@@ -5767,9 +5892,9 @@ def _product_sales_stats(
     product_profit_optom: dict[str, Decimal] = defaultdict(Decimal)
     product_qty_sell: dict[str, Decimal] = defaultdict(Decimal)
     product_qty_optom: dict[str, Decimal] = defaultdict(Decimal)
-    product_qty_return: dict[str, Decimal] = defaultdict(Decimal)
     product_rev_sell: dict[str, Decimal] = defaultdict(Decimal)
     product_rev_optom: dict[str, Decimal] = defaultdict(Decimal)
+    product_qty_return: dict[str, Decimal] = defaultdict(Decimal)
     product_daily: dict[str, dict[str, dict]] = defaultdict(dict)
     product_meta: dict[str, dict] = {}
     last_sale: dict[str, datetime] = dict(seed_last_sale or {})
@@ -5777,46 +5902,55 @@ def _product_sales_stats(
     checks_selling: set[str] = set()
     checks_wholesale: set[str] = set()
 
-    def _remember_meta(pid, name, item, unit_price, unit_cost, p):
-        cat_meta = _product_row_catalog_meta(
-            p,
-            selling_list_ids=selling_list_ids,
-            fallback_name=name,
-            fallback_pid=str(pid),
-        )
-        if unit_cost > 0 and float(cat_meta.get("cost") or 0) <= 0:
-            cat_meta["cost"] = float(unit_cost)
-        if float(cat_meta.get("selling") or 0) <= 0 and unit_price > 0:
-            cat_meta["selling"] = float(unit_price)
-        meta = product_meta.get(pid) or {}
-        product_meta[pid] = {
-            "name": cat_meta["name"]
-            if not _is_placeholder_product_name(cat_meta.get("name") or "")
-            else (name or meta.get("name") or cat_meta["name"]),
-            "image": cat_meta["image"] or meta.get("image") or "",
-            "stock": cat_meta["stock"] or float(meta.get("stock") or 0),
-            "wholesale": float(cat_meta["wholesale"] or meta.get("wholesale") or 0),
-            "selling": float(
-                cat_meta["selling"] or meta.get("selling") or unit_price or 0
-            ),
-            "cost": float(cat_meta["cost"] or meta.get("cost") or unit_cost or 0),
-            "barcode": cat_meta["barcode"] or meta.get("barcode") or "",
-            "sku": cat_meta["sku"] or meta.get("sku") or "",
-        }
-
     for detail in details.values():
         if not isinstance(detail, dict):
             continue
-        is_return_doc = _is_customer_return_sale(detail)
-        if not is_return_doc and not _is_countable_sale(detail):
-            continue
         sale_day = _sale_day(detail)
+        in_period = bool(sale_day and period_start <= sale_day <= period_end)
+        if _is_customer_return_sale(detail):
+            if not in_period:
+                continue
+            for item in _sale_items(detail):
+                qty = abs(_item_qty(item))
+                if qty <= 0:
+                    continue
+                pid, name, _nested = _item_product_ref(item)
+                if not pid:
+                    name = (name or "").strip()
+                    if not name:
+                        continue
+                    pid = f"name:{name.casefold()}"
+                product_qty_return[pid] += qty
+                p = products_by_id.get(pid) if not str(pid).startswith("name:") else None
+                if not p and name:
+                    p = _find_product(products_by_id, products_by_name, product_name=name)
+                cat_meta = _product_row_catalog_meta(
+                    p,
+                    selling_list_ids=selling_list_ids,
+                    fallback_name=name,
+                    fallback_pid=str(pid),
+                )
+                meta = product_meta.get(pid) or {}
+                product_meta[pid] = {
+                    "name": cat_meta["name"]
+                    if not _is_placeholder_product_name(cat_meta.get("name") or "")
+                    else (name or meta.get("name") or cat_meta["name"]),
+                    "image": cat_meta["image"] or meta.get("image") or "",
+                    "stock": cat_meta["stock"] or float(meta.get("stock") or 0),
+                    "wholesale": float(cat_meta["wholesale"] or meta.get("wholesale") or 0),
+                    "selling": float(cat_meta["selling"] or meta.get("selling") or 0),
+                    "cost": float(cat_meta["cost"] or meta.get("cost") or 0),
+                    "barcode": cat_meta["barcode"] or meta.get("barcode") or "",
+                    "sku": cat_meta["sku"] or meta.get("sku") or "",
+                }
+            continue
+        if not _is_countable_sale(detail):
+            continue
         sale_dt = _parse_dt(
             detail.get("completed_at")
             or detail.get("created_at")
             or detail.get("sold_at")
         )
-        in_period = bool(sale_day and period_start <= sale_day <= period_end)
         sale_id = str(detail.get("id") or detail.get("sale_id") or "")
         sale_pl = (
             detail.get("price_list_id")
@@ -5826,9 +5960,6 @@ def _product_sales_stats(
         if isinstance(sale_pl, dict):
             sale_pl = sale_pl.get("id")
         for item in _sale_items(detail):
-            raw_qty = _item_qty(item)
-            # Oddiy chekdagi minus qator = mijoz qaytarishi
-            line_is_return = is_return_doc or raw_qty < 0
             qty_dec, line_rev, line_cost, line_profit, list_id = _compute_line_financials(
                 item,
                 sale_pl=sale_pl,
@@ -5838,8 +5969,8 @@ def _product_sales_stats(
                 selling_list_ids=selling_list_ids,
                 prefer_txn_total=prefer_txn_total,
             )
-            qty = abs(qty_dec) if line_is_return else qty_dec
-            if qty == 0 and (line_is_return or line_rev == 0):
+            qty = qty_dec
+            if qty == 0 and line_rev == 0:
                 continue
 
             pid, name, _nested = _item_product_ref(item)
@@ -5848,21 +5979,6 @@ def _product_sales_stats(
                 if not name:
                     continue
                 pid = f"name:{name.casefold()}"
-
-            unit_price = _item_unit_price(item)
-            p = products_by_id.get(pid) if not str(pid).startswith("name:") else None
-            if not p and name:
-                p = _find_product(products_by_id, products_by_name, product_name=name)
-            unit_cost = _resolve_item_unit_cost(item, products_by_id, products_by_name)
-            if unit_price <= 0 and qty > 0 and abs(line_rev) > 0:
-                unit_price = (abs(line_rev) / qty).quantize(Decimal("0.01"))
-
-            if line_is_return:
-                if not in_period:
-                    continue
-                product_qty_return[pid] += qty
-                _remember_meta(pid, name, item, unit_price, unit_cost, p)
-                continue
 
             # _compute_line_financials dagi TezPOS price_list_id + narx klassifikatsiyasi
             is_selling = list_id == SELLING_LIST_ID or str(list_id) in selling_list_ids
@@ -5886,6 +6002,10 @@ def _product_sales_stats(
                     checks_selling.add(sale_id)
                 else:
                     checks_wholesale.add(sale_id)
+
+            p = products_by_id.get(pid) if not str(pid).startswith("name:") else None
+            if not p and name:
+                p = _find_product(products_by_id, products_by_name, product_name=name)
 
             product_qty[pid] += qty
             product_rev[pid] += line_rev
@@ -5918,7 +6038,35 @@ def _product_sales_stats(
                     bucket["qty_wholesale"] += qty
                     bucket["revenue_wholesale"] += line_rev
 
-            _remember_meta(pid, name, item, unit_price, unit_cost, p)
+            unit_price = _item_unit_price(item)
+            if unit_price <= 0 and qty > 0 and line_rev > 0:
+                unit_price = (line_rev / qty).quantize(Decimal("0.01"))
+            unit_cost = _resolve_item_unit_cost(item, products_by_id, products_by_name)
+            cat_meta = _product_row_catalog_meta(
+                p,
+                selling_list_ids=selling_list_ids,
+                fallback_name=name,
+                fallback_pid=str(pid),
+            )
+            if unit_cost > 0 and float(cat_meta.get("cost") or 0) <= 0:
+                cat_meta["cost"] = float(unit_cost)
+            if float(cat_meta.get("selling") or 0) <= 0 and unit_price > 0:
+                cat_meta["selling"] = float(unit_price)
+            meta = product_meta.get(pid) or {}
+            product_meta[pid] = {
+                "name": cat_meta["name"]
+                if not _is_placeholder_product_name(cat_meta.get("name") or "")
+                else (name or meta.get("name") or cat_meta["name"]),
+                "image": cat_meta["image"] or meta.get("image") or "",
+                "stock": cat_meta["stock"] or float(meta.get("stock") or 0),
+                "wholesale": float(cat_meta["wholesale"] or meta.get("wholesale") or 0),
+                "selling": float(
+                    cat_meta["selling"] or meta.get("selling") or unit_price or 0
+                ),
+                "cost": float(cat_meta["cost"] or meta.get("cost") or unit_cost or 0),
+                "barcode": cat_meta["barcode"] or meta.get("barcode") or "",
+                "sku": cat_meta["sku"] or meta.get("sku") or "",
+            }
 
     all_pids: set[str] = (
         set(product_qty.keys()) | set(product_qty_return.keys())
@@ -6593,7 +6741,7 @@ def _build_top_products_pack(
     if include_unsold:
         fast = False
     mode = "f" if fast else ("u" if include_unsold else "x")
-    pack_key = f"{memo_prefix}|topspack22|{start}|{end}|{limit}|{mode}|{channel}"
+    pack_key = f"{memo_prefix}|topspack21|{start}|{end}|{limit}|{mode}|{channel}"
     cached = _TEZPOS_MEMO.get(pack_key)
     today = timezone.localdate()
     cache_ttl = _stats_cache_ttl(end, today, fast=fast)
@@ -6712,9 +6860,7 @@ def _build_top_products_pack(
         pl for pl in (price_lists or []) if isinstance(pl, dict) and pl.get("is_active", True)
     ]
 
-    raw_period = [s for s in period_sales if isinstance(s, dict)]
-    return_sales = [s for s in raw_period if _is_customer_return_sale(s)]
-    period_sales = [s for s in raw_period if _is_countable_sale(s)]
+    period_sales = [s for s in period_sales if isinstance(s, dict) and _is_countable_sale(s)]
 
     # TezPOS chek jami (sale.total) — mahsulot yig‘indisi shunga moslashishi kerak
     expected_gross = float(
@@ -6736,21 +6882,15 @@ def _build_top_products_pack(
 
     # Ro‘yxatda items bo‘lsa — darhol; yo‘q bo‘lsa deadline ichida parallel detail
     deadline = time.time() + max(14.0, overall - 6.0)
-    sales_for_details = list(period_sales) + list(return_sales)
     details_map, _inline_n, fetched_n = _collect_sale_details_for_stats(
         token,
         server,
-        sales_for_details,
-        detail_cap=detail_cap + min(80, max(20, len(return_sales) * 2)),
+        period_sales,
+        detail_cap=detail_cap,
         per_sale_timeout=2.6 if single_day else 2.0,
         chunk_timeout=min(32.0, max(10.0, overall / 3.5)),
         deadline=deadline if detail_cap > 0 else None,
     )
-    # Inline items bo‘lgan qaytarish cheklari ham details_map ga tushsin
-    for s in return_sales:
-        sid = str(s.get("id") or "").strip()
-        if sid and sid not in details_map and _sale_items(s):
-            details_map[sid] = s
     need_fetch_n = sum(
         1
         for s in period_sales
@@ -6950,7 +7090,7 @@ def _peek_cached_top_pack(
         channel = "retail"
     for limit in (_TOP_LIMIT_ALL, 100, 50, 20):
         for mode in ("u", "x", "f"):
-            key = f"{memo_prefix}|topspack22|{start}|{end}|{limit}|{mode}|{channel}"
+            key = f"{memo_prefix}|topspack21|{start}|{end}|{limit}|{mode}|{channel}"
             hit = _TEZPOS_MEMO.get(key)
             if not hit:
                 continue
@@ -6960,7 +7100,7 @@ def _peek_cached_top_pack(
                     return pack
             # ham channel=all
             if channel != "all":
-                key2 = f"{memo_prefix}|topspack22|{start}|{end}|{limit}|{mode}|all"
+                key2 = f"{memo_prefix}|topspack21|{start}|{end}|{limit}|{mode}|all"
                 hit2 = _TEZPOS_MEMO.get(key2)
                 if hit2:
                     pack2 = hit2[1] if isinstance(hit2, (list, tuple)) and len(hit2) > 1 else hit2
@@ -6978,23 +7118,15 @@ def _stock_in_qty_maps(
     timeout: float = 28,
     max_pages: int = 60,
     fetch_details: bool = True,
-) -> dict:
+) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
     """
-    Davr bo‘yicha kirim / ta'minotchiga qaytarish.
-    return: by_id, by_name, names, supplier_return_by_id, supplier_return_by_name
+    Davr bo‘yicha kirim va ta'minotchiga qaytarish.
+    Returns: (kirim_by_id, kirim_by_name, supplier_ret_by_id, supplier_ret_by_name)
     """
     by_id: dict[str, float] = {}
     by_name: dict[str, float] = {}
-    names: dict[str, str] = {}
-    supplier_by_id: dict[str, float] = {}
-    supplier_by_name: dict[str, float] = {}
-    empty = {
-        "by_id": by_id,
-        "by_name": by_name,
-        "names": names,
-        "supplier_return_by_id": supplier_by_id,
-        "supplier_return_by_name": supplier_by_name,
-    }
+    ret_id: dict[str, float] = {}
+    ret_name: dict[str, float] = {}
     try:
         raw = (
             tezpos_api.get_stock_receipts(
@@ -7008,25 +7140,17 @@ def _stock_in_qty_maps(
             or []
         )
     except (tezpos_api.TezPosApiError, TimeoutError, OSError):
-        return empty
+        return by_id, by_name, ret_id, ret_name
 
-    filtered: list[dict] = []
-    for r in raw:
-        if not isinstance(r, dict):
-            continue
-        d = _receipt_day(r)
-        if d is not None and (d < start or d > end):
-            continue
-        filtered.append(r)
-
+    receipts: list[dict] = [r for r in raw if isinstance(r, dict)]
     if fetch_details:
         need_ids = [
             str(r.get("id") or "").strip()
-            for r in filtered
+            for r in receipts
             if str(r.get("id") or "").strip() and not _receipt_items(r)
         ]
         if need_ids:
-            detail_cap = min(len(need_ids), 40 if start == end else 24)
+            details: dict[str, dict] = {}
 
             def _one(rid: str):
                 try:
@@ -7034,59 +7158,40 @@ def _stock_in_qty_maps(
                 except (tezpos_api.TezPosApiError, TimeoutError, OSError):
                     return rid, None
 
-            workers = min(8, max(2, detail_cap))
+            workers = min(8, max(2, len(need_ids)))
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futs = [pool.submit(_one, rid) for rid in need_ids[:detail_cap]]
-                for fut in as_completed(futs):
+                for fut in as_completed([pool.submit(_one, rid) for rid in need_ids]):
                     try:
                         rid, data = fut.result()
                     except Exception:
                         continue
                     if isinstance(data, dict) and _receipt_items(data):
-                        for i, r in enumerate(filtered):
-                            if str(r.get("id") or "") == rid:
-                                filtered[i] = data
-                                break
+                        details[rid] = data
+            if details:
+                merged: list[dict] = []
+                for r in receipts:
+                    rid = str(r.get("id") or "").strip()
+                    merged.append(details.get(rid) or r)
+                receipts = merged
 
-    def _absorb(pid: str, name: str, qty: float):
-        if qty > 0:
-            if pid and not str(pid).startswith("name:"):
-                by_id[pid] = by_id.get(pid, 0.0) + qty
-                if name:
-                    names[pid] = name
-            if name:
-                key = name.casefold()
-                by_name[key] = by_name.get(key, 0.0) + qty
-        elif qty < 0:
-            aq = abs(qty)
-            if pid and not str(pid).startswith("name:"):
-                supplier_by_id[pid] = supplier_by_id.get(pid, 0.0) + aq
-                if name:
-                    names[pid] = name
-            if name:
-                key = name.casefold()
-                supplier_by_name[key] = supplier_by_name.get(key, 0.0) + aq
+    def _add(target_id: dict, target_name: dict, qty: float, pid: str, name: str):
+        if qty == 0:
+            return
+        if pid and not str(pid).startswith("name:"):
+            target_id[pid] = target_id.get(pid, 0.0) + qty
+        if name:
+            key = name.casefold()
+            target_name[key] = target_name.get(key, 0.0) + qty
 
-    for r in filtered:
-        # Hujjat turi: return / qaytarish
-        kind = str(
-            r.get("type")
-            or r.get("document_type")
-            or r.get("kind")
-            or r.get("operation")
-            or ""
-        ).strip().lower()
-        doc_is_supplier_return = bool(
-            r.get("is_return")
-            or r.get("is_supplier_return")
-            or (kind and any(x in kind for x in ("return", "refund", "qaytar", "vozvrat")))
-        )
+    for r in receipts:
+        d = _receipt_day(r)
+        if d is not None and (d < start or d > end):
+            continue
+        is_sup_ret = _is_supplier_return_receipt(r)
         for it in _receipt_items(r):
             qty = float(_dec(it.get("quantity") or it.get("qty") or it.get("count")))
             if qty == 0:
                 continue
-            if doc_is_supplier_return and qty > 0:
-                qty = -qty
             pid = ""
             name = ""
             nested = it.get("product")
@@ -7097,15 +7202,11 @@ def _stock_in_qty_maps(
                 pid = str(it.get("product_id") or it.get("product") or "").strip()
             if not name:
                 name = (it.get("product_name") or it.get("name") or "").strip()
-            _absorb(pid, name, qty)
-
-    return {
-        "by_id": by_id,
-        "by_name": by_name,
-        "names": names,
-        "supplier_return_by_id": supplier_by_id,
-        "supplier_return_by_name": supplier_by_name,
-    }
+            if is_sup_ret or qty < 0:
+                _add(ret_id, ret_name, abs(qty), pid, name)
+            else:
+                _add(by_id, by_name, qty, pid, name)
+    return by_id, by_name, ret_id, ret_name
 
 
 def _tops_date_label(start: date, end: date) -> str:
@@ -7140,17 +7241,16 @@ def cabinet_stock_in_period(request):
         start, end = end, start
     if (end - start).days > 92:
         start = end - timedelta(days=92)
-    maps = _stock_in_qty_maps(token, server, start, end)
+    by_id, by_name, ret_id, ret_name = _stock_in_qty_maps(token, server, start, end)
     return JsonResponse(
         {
             "ok": True,
             "from": start.isoformat(),
             "to": end.isoformat(),
-            "by_id": maps.get("by_id") or {},
-            "by_name": maps.get("by_name") or {},
-            "names": maps.get("names") or {},
-            "supplier_return_by_id": maps.get("supplier_return_by_id") or {},
-            "supplier_return_by_name": maps.get("supplier_return_by_name") or {},
+            "by_id": by_id,
+            "by_name": by_name,
+            "supplier_return_by_id": ret_id,
+            "supplier_return_by_name": ret_name,
         }
     )
 
@@ -7206,7 +7306,7 @@ def cabinet_top_export(request):
     headers = [
         "Sana",
         "Mahsulot",
-        "Tannarxi",
+        "Tannarx",
         "Sotuv narxi",
         "Optom narxi",
         "Sotuvda sotilgan",
@@ -7239,46 +7339,39 @@ def cabinet_top_export(request):
         rows = _prepare_top_rows_for_view(
             pack.get("topProducts") or [],
             channel=channel,
-            status_filter=status_filter if status_filter != "all" else "all",
+            status_filter=status_filter if status_filter != "all" else "sold",
             sort=sort_mode,
             limit=_TOP_LIMIT_ALL,
         )
-        maps = _stock_in_qty_maps(
-            token, server, day, day, timeout=18, max_pages=30, fetch_details=True
+        kirim_id, kirim_name, sret_id, sret_name = _stock_in_qty_maps(
+            token, server, day, day, timeout=18, max_pages=40, fetch_details=True
         )
-        kirim_id = maps.get("by_id") or {}
-        kirim_name = maps.get("by_name") or {}
-        kirim_names = maps.get("names") or {}
-        sup_id = maps.get("supplier_return_by_id") or {}
-        sup_name = maps.get("supplier_return_by_name") or {}
         seen: set[str] = set()
         for row in rows:
             pid = str(row.get("id") or row.get("product_id") or "").strip()
             name = (row.get("name") or "").strip()
             kirim = 0.0
             if pid and pid in kirim_id:
-                kirim = float(kirim_id[pid] or 0)
+                kirim = kirim_id[pid]
             elif name and name.casefold() in kirim_name:
-                kirim = float(kirim_name[name.casefold()] or 0)
-            sup = float(row.get("qty_supplier_return") or 0)
-            if pid and pid in sup_id:
-                sup = float(sup_id[pid] or 0)
-            elif name and name.casefold() in sup_name:
-                sup = float(sup_name[name.casefold()] or 0)
+                kirim = kirim_name[name.casefold()]
+            sret = 0.0
+            if pid and pid in sret_id:
+                sret = sret_id[pid]
+            elif name and name.casefold() in sret_name:
+                sret = sret_name[name.casefold()]
             qs = float(row.get("qty_selling") or 0)
             qw = float(row.get("qty_wholesale") or 0)
             qret = float(row.get("qty_return") or row.get("return_qty") or 0)
-            if qs <= 0 and qw <= 0 and kirim <= 0 and qret <= 0 and sup <= 0:
+            if qs <= 0 and qw <= 0 and kirim <= 0 and qret <= 0 and sret <= 0:
                 continue
             if pid:
                 seen.add(pid)
-            if name:
-                seen.add("n:" + name.casefold())
             ws.append(
                 [
                     day.isoformat(),
                     name,
-                    float(row.get("cost") or 0),
+                    float(row.get("cost") or row.get("cost_price") or 0),
                     float(row.get("selling") or row.get("selling_price") or 0),
                     float(row.get("wholesale") or row.get("wholesale_price") or 0),
                     qs,
@@ -7287,18 +7380,17 @@ def cabinet_top_export(request):
                     float(row.get("profit_wholesale") or 0),
                     float(kirim),
                     _tops_excel_dash(qret),
-                    _tops_excel_dash(sup),
+                    _tops_excel_dash(sret or row.get("qty_supplier_return")),
                 ]
             )
         for pid, kqty in kirim_id.items():
             if pid in seen or float(kqty or 0) <= 0:
                 continue
-            name = kirim_names.get(pid) or pid
-            seen.add(pid)
+            sret = float(sret_id.get(pid) or 0)
             ws.append(
                 [
                     day.isoformat(),
-                    name,
+                    pid,
                     0,
                     0,
                     0,
@@ -7308,12 +7400,13 @@ def cabinet_top_export(request):
                     0,
                     float(kqty),
                     "-",
-                    _tops_excel_dash(sup_id.get(pid)),
+                    _tops_excel_dash(sret),
                 ]
             )
+            seen.add(pid)
         day += timedelta(days=1)
 
-    ws.column_dimensions["A"].width = 12
+    ws.column_dimensions["A"].width = 24
     ws.column_dimensions["B"].width = 36
     for col in ("C", "D", "E", "F", "G", "H", "I", "J", "K", "L"):
         ws.column_dimensions[col].width = 16
