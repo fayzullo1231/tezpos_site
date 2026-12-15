@@ -1967,10 +1967,10 @@
     topsExportBtn.href = `${data.topExportUrl}?${qs}`;
   };
 
-  const topsDateLabel = () =>
+  const topsExportDateLabel = () =>
     topsFrom === topsTo ? topsFrom : `${topsFrom} — ${topsTo}`;
 
-  const dashRet = (n) => {
+  const topsExportDashRet = (n) => {
     const v = Number(n || 0);
     return v === 0 || !Number.isFinite(v) ? "-" : v;
   };
@@ -2015,7 +2015,6 @@
       alert("Avval ma’lumot yuklansin (To‘liq cheklar tugaguncha kuting), so‘ng Excel yuklang.");
       return;
     }
-    const prev = topsExportBtn ? topsExportBtn.textContent : "";
     if (topsExportBtn) {
       topsExportBtn.classList.add("is-busy");
       topsExportBtn.setAttribute("aria-disabled", "true");
@@ -2023,7 +2022,7 @@
     }
     try {
       const { byId, byName } = await fetchKirimMaps();
-      const dateLabel = topsDateLabel();
+      const dateLabel = topsExportDateLabel();
       const headers = [
         "Sana",
         "Mahsulot",
@@ -2054,8 +2053,8 @@
           Math.round(Number(r.profit_selling || 0)),
           Math.round(Number(r.profit_wholesale || 0)),
           kirim,
-          dashRet(r.qty_return || r.return_qty),
-          dashRet(r.qty_supplier_return),
+          topsExportDashRet(r.qty_return || r.return_qty),
+          topsExportDashRet(r.qty_supplier_return),
         ];
       });
       const ws = XLSX.utils.aoa_to_sheet([headers, ...body]);
